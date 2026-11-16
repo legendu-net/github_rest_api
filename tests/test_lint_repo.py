@@ -69,6 +69,14 @@ def test_list_tracked_files_excludes_symlinks(tmp_path):
     assert list_tracked_files(tmp_path) == ["AGENTS.md"]
 
 
+def test_list_tracked_files_excludes_removed_working_tree_files(tmp_path):
+    _init_repo(tmp_path, {"kept.md": "# Kept\n", "removed.md": "# Removed\n"})
+    (tmp_path / "removed.md").unlink()
+    with Repo(str(tmp_path)) as repo:
+        assert b"removed.md" in repo.open_index()
+    assert list_tracked_files(tmp_path) == ["kept.md"]
+
+
 def test_list_tracked_files_survives_a_non_utf8_filename(tmp_path):
     # Git tracks arbitrary byte sequences as filenames; decoding with
     # `surrogateescape` must not raise on one that isn't valid UTF-8. Written
@@ -79,6 +87,7 @@ def test_list_tracked_files_survives_a_non_utf8_filename(tmp_path):
 
     porcelain.init(str(tmp_path))
     raw_name = b"caf\xe9.py"
+    (tmp_path / raw_name.decode(errors="surrogateescape")).write_bytes(b"")
     with Repo(str(tmp_path)) as repo:
         index = repo.open_index()
         index[raw_name] = IndexEntry(
