@@ -7,6 +7,12 @@ on:
       - dev
       - main
 
+concurrency:
+  # Must differ from the called review workflow's `claude-review-<n>` group,
+  # otherwise the caller and the callee deadlock on the same group.
+  group: pr-workflow-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   lint_code:
     uses: legendu-net/.github/.github/workflows/lint.yaml@main
