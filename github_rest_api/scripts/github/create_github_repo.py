@@ -17,12 +17,13 @@ from github_rest_api.utils import as_str_sequence
 
 logger = logging.getLogger(__name__)
 
-# Workflows that configure this repository itself rather than the repositories
-# created from these templates.
-_REPO_ONLY_WORKFLOWS = frozenset({"check-workflow-template.yaml"})
-
 # The default GitHub repo to copy workflow templates from.
-DEFAULT_WORKFLOWS_REPO = "legendu-net/github_rest_api"
+DEFAULT_WORKFLOWS_REPO = "legendu-net/.github"
+DEFAULT_WORKFLOWS_DIR = "workflow-templates"
+FALLBACK_WORKFLOWS_DIR = ".github/workflows"
+
+# Workflows that only apply when the repository has a `dev` branch.
+_DEV_ONLY_WORKFLOWS = frozenset({"create-pr-to-dev.yaml", "create-pr-dev-to-main.yaml"})
 
 
 def _create_remote_repo(
@@ -105,6 +106,7 @@ def _init_local_repo(
     push: bool,
     branches: Sequence[str] = ("main",),
     workflows_repo: str = DEFAULT_WORKFLOWS_REPO,
+    workflows_dir: str = "",
 ) -> None:
     branches = list(dict.fromkeys(branches))
     if not branches:
@@ -173,7 +175,13 @@ def _init_local_repo(
             logger.info("Successfully pushed branch '%s'.", branch)
     else:
         logger.info("Skipping push (pass --push to push branches to the remote).")
-    _add_workflow(path, workflows_repo=workflows_repo, token=token)
+    _add_workflow(
+        path,
+        workflows_repo=workflows_repo,
+        token=token,
+        branches=branches,
+        workflows_dir=workflows_dir,
+    )
 
 
 def create_github_repo(
@@ -186,6 +194,7 @@ def create_github_repo(
     push: bool,
     branches: Sequence[str] = ("main",),
     workflows_repo: str = DEFAULT_WORKFLOWS_REPO,
+    workflows_dir: str = "",
 ) -> None:
     branches = as_str_sequence(branches)
     token = resolve_github_token(token)
@@ -202,17 +211,38 @@ def create_github_repo(
         protocol=protocol,
         push=push,
         workflows_repo=workflows_repo,
+        workflows_dir=workflows_dir,
     )
 
 
-def _list_workflow_entries(workflows_repo: str, token: str) -> list[dict]:
+def _resolve_workflows_dir(workflows_repo: str, workflows_dir: str = "") -> str:
+    """Resolve the contents directory path inside ``workflows_repo``."""
+    cleaned = workflows_dir.strip("/")
+    if cleaned:
+        return cleaned
+    if workflows_repo == DEFAULT_WORKFLOWS_REPO:
+        return DEFAULT_WORKFLOWS_DIR
+    return FALLBACK_WORKFLOWS_DIR
+
+
+def _list_workflow_entries(
+    workflows_repo: str,
+    token: str,
+    workflows_dir: str = "",
+    include_dev_workflows: bool = True,
+) -> list[dict]:
     """List the workflow template file entries available in a GitHub repo.
 
     :param workflows_repo: The GitHub repo (in the format of owner/repo) to
         list workflow templates from.
     :param token: The GitHub token used to authenticate the request.
+    :param workflows_dir: Directory inside ``workflows_repo`` containing
+        workflow templates. Defaults to ``workflow-templates`` for
+        ``DEFAULT_WORKFLOWS_REPO`` and ``.github/workflows`` otherwise.
+    :param include_dev_workflows: Whether to include ``dev``-only workflows.
     """
-    url = f"{URL_API}/repos/{workflows_repo}/contents/.github/workflows"
+    resolved_dir = _resolve_workflows_dir(workflows_repo, workflows_dir)
+    url = f"{URL_API}/repos/{workflows_repo}/contents/{resolved_dir}"
     resp = requests.get(
         url=url, headers=build_http_headers(token), timeout=DEFAULT_TIMEOUT
     )
@@ -222,11 +252,16 @@ def _list_workflow_entries(workflows_repo: str, token: str) -> list[dict]:
         for entry in resp.json()
         if entry["type"] == "file"
         and entry["name"].endswith(".yaml")
-        and entry["name"] not in _REPO_ONLY_WORKFLOWS
+        and (include_dev_workflows or entry["name"] not in _DEV_ONLY_WORKFLOWS)
     ]
 
 
-def _download_workflow(workflows_repo: str, entry: dict, token: str) -> str:
+def _download_workflow(
+    workflows_repo: str,
+    entry: dict,
+    token: str,
+    workflows_dir: str = "",
+) -> str:
     """Download the raw content of a single workflow template.
 
     Prefers the entry's ``download_url`` (served from
@@ -239,6 +274,8 @@ def _download_workflow(workflows_repo: str, entry: dict, token: str) -> str:
         download the workflow template from.
     :param entry: A file entry as returned by ``_list_workflow_entries``.
     :param token: The GitHub token used to authenticate the request.
+    :param workflows_dir: Directory inside ``workflows_repo`` containing
+        workflow templates (used only for the contents API fallback).
     """
     download_url = entry.get("download_url")
     if download_url:
@@ -249,9 +286,10 @@ def _download_workflow(workflows_repo: str, entry: dict, token: str) -> str:
         # content.
         resp = requests.get(url=download_url, timeout=DEFAULT_TIMEOUT)
     else:
-        url = f"{URL_API}/repos/{workflows_repo}/contents/.github/workflows/{
-            entry['name']
-        }"
+        resolved_dir = _resolve_workflows_dir(workflows_repo, workflows_dir)
+        url = (
+            f"{URL_API}/repos/{workflows_repo}/contents/{resolved_dir}/{entry['name']}"
+        )
         headers = build_http_headers(token) | {
             "Accept": "application/vnd.github.raw+json"
         }
@@ -260,26 +298,48 @@ def _download_workflow(workflows_repo: str, entry: dict, token: str) -> str:
     return resp.text
 
 
-def _add_workflow(path: Path, workflows_repo: str, token: str) -> None:
+def _add_workflow(
+    path: Path,
+    workflows_repo: str,
+    token: str,
+    branches: Sequence[str] = ("main",),
+    workflows_dir: str = "",
+) -> None:
     """Download workflow templates from a GitHub repo into a local repo.
 
     :param path: The local repo directory to add workflow templates to.
     :param workflows_repo: The GitHub repo (in the format of owner/repo) to
         copy workflow templates from. An empty string skips this step.
     :param token: The GitHub token used to authenticate the requests.
+    :param branches: Branches in the target repo; ``dev``-only workflows are
+        skipped when ``"dev"`` is not included.
+    :param workflows_dir: Optional directory inside ``workflows_repo``
+        containing workflow templates.
     """
     if not workflows_repo:
         logger.info("Skipping workflow templates (workflows_repo is empty).")
         return
-    entries = _list_workflow_entries(workflows_repo, token)
+    resolved_dir = _resolve_workflows_dir(workflows_repo, workflows_dir)
+    entries = _list_workflow_entries(
+        workflows_repo,
+        token,
+        workflows_dir=resolved_dir,
+        include_dev_workflows="dev" in branches,
+    )
     if not entries:
-        raise FileNotFoundError(f"No workflow templates found in '{workflows_repo}'.")
+        raise FileNotFoundError(
+            f"No workflow templates found in '{workflows_repo}/{resolved_dir}'."
+        )
     dir_dest = path / ".github" / "workflows"
     dir_dest.mkdir(parents=True, exist_ok=True)
     for entry in entries:
         dest = dir_dest / entry["name"]
         if not dest.exists():
-            dest.write_text(_download_workflow(workflows_repo, entry, token))
+            dest.write_text(
+                _download_workflow(
+                    workflows_repo, entry, token, workflows_dir=resolved_dir
+                )
+            )
             logger.info("Downloaded workflow %s from %s", entry["name"], workflows_repo)
 
 
@@ -358,6 +418,14 @@ def parse_args(args=None, namespace=None):
         "Pass an empty string to skip copying workflow templates.",
     )
     parser.add_argument(
+        "--workflows-dir",
+        dest="workflows_dir",
+        default="",
+        help="Directory inside --workflows-repo containing workflow templates "
+        f"(default: '{DEFAULT_WORKFLOWS_DIR}' for {DEFAULT_WORKFLOWS_REPO}, "
+        f"'{FALLBACK_WORKFLOWS_DIR}' otherwise).",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         dest="verbose",
@@ -381,6 +449,7 @@ def main() -> int:
             protocol=args.protocol,
             push=args.push,
             workflows_repo=args.workflows_repo,
+            workflows_dir=args.workflows_dir,
         )
     except Exception as e:
         logger.error("Failed to create GitHub repo: %s", e, exc_info=args.verbose)
