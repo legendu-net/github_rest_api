@@ -7,10 +7,13 @@ from dulwich.refs import HEADREF
 
 from github_rest_api.github import DEFAULT_TIMEOUT
 from github_rest_api.scripts.github.create_github_repo import (
+    DEFAULT_WORKFLOWS_REPO,
     _add_workflow,
     _download_workflow,
     _ensure_remote,
     _init_local_repo,
+    _resolve_workflows_dir,
+    parse_args,
 )
 
 KEPT_BRANCH = "kept"
@@ -186,17 +189,17 @@ def _mock_response(json_data=None, text=""):
     return resp
 
 
-def _workflow_entry(name, type_="file"):
+def _workflow_entry(name, type_="file", workflows_dir=".github/workflows"):
     return {
         "name": name,
         "type": type_,
-        "download_url": f"https://raw.githubusercontent.com/owner/name/main/.github/workflows/{name}",
+        "download_url": f"https://raw.githubusercontent.com/owner/name/main/{workflows_dir}/{name}",
     }
 
 
-def _fake_get(listing, contents):
+def _fake_get(listing, contents, expected_dir=".github/workflows"):
     def get(url, timeout, headers=None):
-        if url.endswith("/contents/.github/workflows"):
+        if url.endswith(f"/contents/{expected_dir}"):
             return _mock_response(json_data=listing)
         name = url.rsplit("/", 1)[-1]
         return _mock_response(text=contents[name])
@@ -204,25 +207,168 @@ def _fake_get(listing, contents):
     return get
 
 
-def test_add_workflow_downloads_templates_and_skips_non_files(tmp_path):
+def test_resolve_workflows_dir():
+    assert _resolve_workflows_dir(DEFAULT_WORKFLOWS_REPO) == "workflow-templates"
+    assert _resolve_workflows_dir("owner/name") == ".github/workflows"
+    assert _resolve_workflows_dir("owner/name", "/custom/dir/") == "custom/dir"
+    assert _resolve_workflows_dir(DEFAULT_WORKFLOWS_REPO, "/") == "workflow-templates"
+    assert _resolve_workflows_dir("owner/name", "///") == ".github/workflows"
+    assert (
+        _resolve_workflows_dir(DEFAULT_WORKFLOWS_REPO, ".github/workflows")
+        == ".github/workflows"
+    )
+
+
+def test_parse_args_workflow_defaults():
+    args = parse_args(["-u", "owner/repo"])
+    assert args.workflows_repo == "legendu-net/.github"
+    assert args.workflows_dir == ""
+
+    custom = parse_args(["-u", "owner/repo", "--workflows-dir", "custom/dir"])
+    assert custom.workflows_dir == "custom/dir"
+
+
+def test_add_workflow_explicit_workflows_dir_and_fallback(tmp_path):
+    dest = tmp_path / "repo"
+    dest.mkdir()
+    listing = [{"name": "lint.yaml", "type": "file", "download_url": None}]
+    contents = {"lint.yaml": "name: lint\n"}
+
+    with patch(
+        "github_rest_api.scripts.github.create_github_repo.requests.get",
+        side_effect=_fake_get(listing, contents, expected_dir="custom/dir"),
+    ) as mock_get:
+        _add_workflow(
+            dest,
+            workflows_repo="owner/name",
+            token="",
+            workflows_dir="/custom/dir/",
+        )
+
+    assert (
+        mock_get.call_args_list[0]
+        .kwargs["url"]
+        .endswith("/repos/owner/name/contents/custom/dir")
+    )
+    assert (
+        mock_get.call_args_list[1]
+        .kwargs["url"]
+        .endswith("/repos/owner/name/contents/custom/dir/lint.yaml")
+    )
+    assert (dest / ".github" / "workflows" / "lint.yaml").read_text() == "name: lint\n"
+
+
+def test_add_workflow_default_repo_uses_workflow_templates_dir(tmp_path):
+    dest = tmp_path / "repo"
+    dest.mkdir()
+    listing = [
+        _workflow_entry("lint.yaml", workflows_dir="workflow-templates"),
+        _workflow_entry("lint.properties.json", workflows_dir="workflow-templates"),
+        _workflow_entry("subdir", type_="dir", workflows_dir="workflow-templates"),
+    ]
+    contents = {"lint.yaml": "name: lint\n"}
+
+    with patch(
+        "github_rest_api.scripts.github.create_github_repo.requests.get",
+        side_effect=_fake_get(listing, contents, expected_dir="workflow-templates"),
+    ) as mock_get:
+        _add_workflow(dest, workflows_repo=DEFAULT_WORKFLOWS_REPO, token="")
+
+    first_url = mock_get.call_args_list[0].kwargs["url"]
+    assert first_url.endswith(
+        f"/repos/{DEFAULT_WORKFLOWS_REPO}/contents/workflow-templates"
+    )
+    workflows_dir = dest / ".github" / "workflows"
+    assert {p.name for p in workflows_dir.iterdir()} == {"lint.yaml"}
+    assert (workflows_dir / "lint.yaml").read_text() == "name: lint\n"
+
+
+def test_add_workflow_custom_repo_uses_dot_github_workflows(tmp_path):
     dest = tmp_path / "repo"
     dest.mkdir()
     listing = [
         _workflow_entry("lint.yaml"),
-        _workflow_entry("check-workflow-template.yaml"),
         _workflow_entry("subdir", type_="dir"),
     ]
     contents = {"lint.yaml": "name: lint\n"}
 
     with patch(
         "github_rest_api.scripts.github.create_github_repo.requests.get",
-        side_effect=_fake_get(listing, contents),
-    ):
+        side_effect=_fake_get(listing, contents, expected_dir=".github/workflows"),
+    ) as mock_get:
         _add_workflow(dest, workflows_repo="owner/name", token="")
 
+    first_url = mock_get.call_args_list[0].kwargs["url"]
+    assert first_url.endswith("/repos/owner/name/contents/.github/workflows")
     workflows_dir = dest / ".github" / "workflows"
     assert {p.name for p in workflows_dir.iterdir()} == {"lint.yaml"}
     assert (workflows_dir / "lint.yaml").read_text() == "name: lint\n"
+
+
+def test_add_workflow_skips_dev_workflows_without_dev_branch(tmp_path):
+    dest = tmp_path / "repo"
+    dest.mkdir()
+    listing = [
+        _workflow_entry("lint.yaml", workflows_dir="workflow-templates"),
+        _workflow_entry("create-pr-to-dev.yaml", workflows_dir="workflow-templates"),
+        _workflow_entry(
+            "create-pr-dev-to-main.yaml", workflows_dir="workflow-templates"
+        ),
+    ]
+    contents = {
+        "lint.yaml": "name: lint\n",
+        "create-pr-to-dev.yaml": "name: pr-dev\n",
+        "create-pr-dev-to-main.yaml": "name: pr-main\n",
+    }
+
+    with patch(
+        "github_rest_api.scripts.github.create_github_repo.requests.get",
+        side_effect=_fake_get(listing, contents, expected_dir="workflow-templates"),
+    ):
+        _add_workflow(
+            dest,
+            workflows_repo=DEFAULT_WORKFLOWS_REPO,
+            token="",
+            branches=("main",),
+        )
+
+    workflows_dir = dest / ".github" / "workflows"
+    assert {p.name for p in workflows_dir.iterdir()} == {"lint.yaml"}
+
+
+def test_add_workflow_includes_dev_workflows_with_dev_branch(tmp_path):
+    dest = tmp_path / "repo"
+    dest.mkdir()
+    listing = [
+        _workflow_entry("lint.yaml", workflows_dir="workflow-templates"),
+        _workflow_entry("create-pr-to-dev.yaml", workflows_dir="workflow-templates"),
+        _workflow_entry(
+            "create-pr-dev-to-main.yaml", workflows_dir="workflow-templates"
+        ),
+    ]
+    contents = {
+        "lint.yaml": "name: lint\n",
+        "create-pr-to-dev.yaml": "name: pr-dev\n",
+        "create-pr-dev-to-main.yaml": "name: pr-main\n",
+    }
+
+    with patch(
+        "github_rest_api.scripts.github.create_github_repo.requests.get",
+        side_effect=_fake_get(listing, contents, expected_dir="workflow-templates"),
+    ):
+        _add_workflow(
+            dest,
+            workflows_repo=DEFAULT_WORKFLOWS_REPO,
+            token="",
+            branches=("main", "dev"),
+        )
+
+    workflows_dir = dest / ".github" / "workflows"
+    assert {p.name for p in workflows_dir.iterdir()} == {
+        "lint.yaml",
+        "create-pr-to-dev.yaml",
+        "create-pr-dev-to-main.yaml",
+    }
 
 
 def test_add_workflow_does_not_overwrite_existing_file(tmp_path):
@@ -250,10 +396,14 @@ def test_add_workflow_falls_back_to_contents_api_without_download_url(tmp_path):
 
     with patch(
         "github_rest_api.scripts.github.create_github_repo.requests.get",
-        side_effect=_fake_get(listing, contents),
-    ):
-        _add_workflow(dest, workflows_repo="owner/name", token="")
+        side_effect=_fake_get(listing, contents, expected_dir="workflow-templates"),
+    ) as mock_get:
+        _add_workflow(dest, workflows_repo=DEFAULT_WORKFLOWS_REPO, token="")
 
+    fallback_url = mock_get.call_args_list[1].kwargs["url"]
+    assert fallback_url.endswith(
+        f"/repos/{DEFAULT_WORKFLOWS_REPO}/contents/workflow-templates/lint.yaml"
+    )
     workflows_dir = dest / ".github" / "workflows"
     assert (workflows_dir / "lint.yaml").read_text() == "name: lint\n"
 
@@ -280,6 +430,9 @@ def test_download_workflow_fallback_sends_authenticated_raw_accept_header():
         _download_workflow("owner/name", entry, token="secret-token")
 
     _, kwargs = mock_get.call_args
+    assert kwargs["url"].endswith(
+        "/repos/owner/name/contents/.github/workflows/lint.yaml"
+    )
     assert kwargs["headers"]["Authorization"] == "Bearer secret-token"
     assert kwargs["headers"]["Accept"] == "application/vnd.github.raw+json"
 
@@ -298,19 +451,26 @@ def test_add_workflow_raises_when_repo_has_no_templates(tmp_path):
         _add_workflow(dest, workflows_repo="owner/name", token="")
 
 
-def test_add_workflow_raises_when_repo_has_only_repo_only_workflows(tmp_path):
+def test_add_workflow_raises_when_only_dev_workflows_and_no_dev_branch(tmp_path):
     dest = tmp_path / "repo"
     dest.mkdir()
-    listing = [_workflow_entry("check-workflow-template.yaml")]
+    listing = [
+        _workflow_entry("create-pr-to-dev.yaml", workflows_dir="workflow-templates"),
+    ]
 
     with (
         patch(
             "github_rest_api.scripts.github.create_github_repo.requests.get",
-            side_effect=_fake_get(listing, {}),
+            side_effect=_fake_get(listing, {}, expected_dir="workflow-templates"),
         ),
         pytest.raises(FileNotFoundError),
     ):
-        _add_workflow(dest, workflows_repo="owner/name", token="")
+        _add_workflow(
+            dest,
+            workflows_repo=DEFAULT_WORKFLOWS_REPO,
+            token="",
+            branches=("main",),
+        )
 
 
 def test_add_workflow_skips_when_workflows_repo_is_empty(tmp_path):
