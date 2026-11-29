@@ -50,7 +50,9 @@ def list_tracked_files(root: Path) -> list[str]:
     target (when tracked), and linting the link too would run every check
     twice on the same content -- or, worse, with conflicting options (e.g. a
     link in another directory could pick up a different `.mdformat.toml`
-    than its target).
+    than its target). Entries missing from the working tree (e.g. unstaged
+    deletions, or files removed in a colocated Jujutsu working copy whose
+    `.git/index` still reflects `@-`) are also excluded.
 
     :param root: The root directory of the git repository (not an arbitrary
         subdirectory of one -- the returned paths, and every command a check
@@ -62,10 +64,11 @@ def list_tracked_files(root: Path) -> list[str]:
         # `surrogateescape` so a non-UTF-8 filename (which git tracks fine)
         # doesn't crash the whole run; it just won't print legibly.
         return sorted(
-            name.decode(errors="surrogateescape")
+            path
             for name, entry in repo.open_index().items()
             # A conflicted entry (mid-merge) has no single mode; keep it.
             if not (isinstance(entry, IndexEntry) and stat.S_ISLNK(entry.mode))
+            and (root / (path := name.decode(errors="surrogateescape"))).exists()
         )
     finally:
         repo.close()
