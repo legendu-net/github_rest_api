@@ -1,8 +1,9 @@
 """Auto-merge eligible open pull requests in the repository.
 
 Every open PR is evaluated by ``Repository.auto_merge_pull_requests`` and merged
-only when it passes the eligibility gate (author allowlist, title type, head
-commit age, mergeable state and an approving review or marker comment).
+only when it passes the eligibility gate (author allowlist, title type,
+mergeable state, passing check runs, an approving review or marker comment, and
+head commit age).
 """
 
 import logging
@@ -12,6 +13,7 @@ from argparse import ArgumentParser, Namespace
 
 from github_rest_api import MergeMethod, Repository
 from github_rest_api.github import (
+    DEFAULT_AUTO_MERGE_IGNORED_CHECKS,
     DEFAULT_AUTO_MERGE_MARKER,
     DEFAULT_AUTO_MERGE_TYPES,
     DEFAULT_MIN_AGE_MINUTES,
@@ -68,6 +70,14 @@ def parse_args(args=None, namespace=None) -> Namespace:
         help="The marker substring an approver may comment to approve.",
     )
     parser.add_argument(
+        "--ignored-checks",
+        dest="ignored_checks",
+        nargs="*",
+        default=list(DEFAULT_AUTO_MERGE_IGNORED_CHECKS),
+        help="Check-run job names to ignore (exact match or reusable-workflow "
+        "'/ <name>' suffix), such as the auto-merge workflow's own job.",
+    )
+    parser.add_argument(
         "--merge-method",
         dest="merge_method",
         type=MergeMethod,
@@ -100,6 +110,7 @@ def main() -> int:
         allowed_types=args.allowed_types,
         min_age_minutes=args.min_age_minutes,
         marker=args.marker,
+        ignored_checks=args.ignored_checks,
         merge_method=args.merge_method,
         dry_run=args.dry_run,
     )

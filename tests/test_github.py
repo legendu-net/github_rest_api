@@ -18,12 +18,15 @@ from github_rest_api.github import (
     Repository,
     User,
     _approver_review_states,
+    _check_runs_failure,
     _conventional_type,
     _encrypt_secret,
     _field_gate_failure,
+    _is_ignored_check_run,
     _login,
     _marker_approved,
-    _old_enough,
+    _parse_iso,
+    _remaining_age_seconds,
     _title_type_allowed,
     _validate_secret_name,
 )
@@ -1067,19 +1070,10 @@ def test_marker_approved_ignores_comment_at_head_commit():
     assert _marker_approved(comments, ["bot"], "<!-- ok -->", _HEAD_COMMITTED) is False
 
 
-def test_old_enough_true_for_old_commit():
-    old = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-    assert _old_enough(old, 10) is True
-
-
-def test_old_enough_false_for_recent_commit():
-    recent = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
-    assert _old_enough(recent, 10) is False
-
-
-def test_old_enough_parses_zulu_suffix():
-    old = "2000-01-01T00:00:00Z"
-    assert _old_enough(old, 10) is True
+def test_parse_iso_parses_zulu_suffix():
+    parsed = _parse_iso("2000-01-01T00:00:00Z")
+    assert parsed == datetime(2000, 1, 1, 0, 0, tzinfo=timezone.utc)
+    assert _remaining_age_seconds(parsed, 10) <= 0
 
 
 def test_merge_pull_request_forwards_merge_method():
@@ -1116,7 +1110,110 @@ def test_head_commit_date_uses_list_endpoint_without_files():
     assert mock_get.call_args.kwargs["params"] == {"sha": "abc123", "per_page": 1}
 
 
-def _auto_merge_repo(pr_overrides=None, *, reviews=None, comments=None, commit_age=30):
+def _check_run(
+    name: str, status: str = "completed", conclusion: str | None = "success"
+):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("auto_merge_pull_request", True),
+        ("merge_pull_request / auto_merge_pull_request", True),
+        ("outer / merge_pull_request / auto_merge_pull_request", True),
+        ("not_auto_merge_pull_request", False),
+        ("auto_merge_pull_request_extra", False),
+        ("lint_code / lint", False),
+    ],
+)
+def test_is_ignored_check_run(name, expected):
+    assert _is_ignored_check_run(name, ("auto_merge_pull_request",)) is expected
+
+
+def test_check_runs_failure_passes_empty_and_passing_conclusions():
+    assert _check_runs_failure([]) is None
+    runs = [
+        _check_run("lint", conclusion="success"),
+        _check_run("optional", conclusion="skipped"),
+        _check_run("advisory", conclusion="neutral"),
+        _check_run(
+            "merge_pull_request / auto_merge_pull_request",
+            status="in_progress",
+            conclusion=None,
+        ),
+        _check_run("auto_merge_pull_request", status="queued", conclusion=None),
+    ]
+    assert _check_runs_failure(runs) is None
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+def test_check_runs_failure_rejects_incomplete(status):
+    runs = [
+        _check_run("lint", conclusion="success"),
+        _check_run("test", status=status, conclusion=None),
+    ]
+    failure = _check_runs_failure(runs)
+    assert failure is not None
+    assert "test" in failure
+
+
+@pytest.mark.parametrize(
+    "conclusion",
+    ["failure", "cancelled", "timed_out", "action_required", "stale", None],
+)
+def test_check_runs_failure_rejects_non_passing_conclusion(conclusion):
+    runs = [_check_run("test", status="completed", conclusion=conclusion)]
+    failure = _check_runs_failure(runs)
+    assert failure is not None
+    assert "test" in failure
+
+
+def test_remaining_age_seconds():
+    now = datetime.now(timezone.utc)
+    assert _remaining_age_seconds(now - timedelta(minutes=5), 2) <= 0
+    recent = _remaining_age_seconds(now - timedelta(seconds=30), 2)
+    assert 85 <= recent <= 95
+    future = _remaining_age_seconds(now + timedelta(minutes=1), 2)
+    assert future > 120
+
+
+def test_get_check_runs_passes_url_key_and_limit():
+    repo = Repository("token", "owner/name")
+    with patch.object(repo, "_extract_all", return_value=[]) as mock_extract:
+        repo.get_check_runs("feature/a b", n=5)
+    assert mock_extract.call_args.kwargs["url"] == (
+        "https://api.github.com/repos/owner/name/commits/feature%2Fa%20b/check-runs"
+    )
+    assert mock_extract.call_args.kwargs["key"] == "check_runs"
+    assert mock_extract.call_args.kwargs["n"] == 5
+
+
+def test_get_check_runs_paginates():
+    repo = Repository("token", "owner/name")
+    full_page, last_page = MagicMock(), MagicMock()
+    full_page.json.return_value = {
+        "total_count": 101,
+        "check_runs": [_check_run(f"c{i}") for i in range(100)],
+    }
+    last_page.json.return_value = {
+        "total_count": 101,
+        "check_runs": [_check_run("c100")],
+    }
+    with patch.object(repo, "_get", side_effect=[full_page, last_page]) as mock_get:
+        runs = repo.get_check_runs("abc123")
+    assert len(runs) == 101
+    assert mock_get.call_count == 2
+
+
+def _auto_merge_repo(
+    pr_overrides=None,
+    *,
+    reviews=None,
+    comments=None,
+    check_runs=None,
+    commit_age: float = 30,
+):
     """Build a Repository with all should_auto_merge dependencies patched to pass.
 
     Individual tests override one field to exercise a single failing gate.
@@ -1124,6 +1221,7 @@ def _auto_merge_repo(pr_overrides=None, *, reviews=None, comments=None, commit_a
     repo = Repository("token", "owner/name")
     pr = {
         "number": 1,
+        "state": "open",
         "draft": False,
         "user": {"login": "bot"},
         "title": "chore: bump",
@@ -1132,9 +1230,15 @@ def _auto_merge_repo(pr_overrides=None, *, reviews=None, comments=None, commit_a
     }
     pr.update(pr_overrides or {})
     committed = (datetime.now(timezone.utc) - timedelta(minutes=commit_age)).isoformat()
+    default_checks = [_check_run("test_code / test")]
     patches = [
         patch.object(repo, "get_pull_request", return_value=pr),
         patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(
+            repo,
+            "get_check_runs",
+            return_value=default_checks if check_runs is None else check_runs,
+        ),
         patch.object(
             repo,
             "get_pull_request_reviews",
@@ -1233,6 +1337,11 @@ def test_should_auto_merge_skips_marker_comment_before_head_commit():
     assert _run_should_auto_merge(repo, patches) is None
 
 
+def test_should_auto_merge_skips_closed_pr():
+    repo, patches = _auto_merge_repo({"state": "closed"})
+    assert _run_should_auto_merge(repo, patches) is None
+
+
 def test_should_auto_merge_skips_draft():
     repo, patches = _auto_merge_repo({"draft": True})
     assert _run_should_auto_merge(repo, patches) is None
@@ -1253,9 +1362,392 @@ def test_should_auto_merge_skips_unclean_state():
     assert _run_should_auto_merge(repo, patches) is None
 
 
-def test_should_auto_merge_skips_too_new():
+def test_should_auto_merge_skips_too_new_when_not_waiting():
     repo, patches = _auto_merge_repo(commit_age=0)
-    assert _run_should_auto_merge(repo, patches) is None
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches, wait_for_age=False) is None
+    mock_sleep.assert_not_called()
+
+
+def test_should_auto_merge_skips_in_progress_check_run_without_sleeping():
+    repo, patches = _auto_merge_repo(
+        commit_age=0.5,
+        check_runs=[
+            _check_run("lint_code / lint", status="completed", conclusion="success"),
+            _check_run("test_code / test", status="in_progress", conclusion=None),
+        ],
+    )
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches) is None
+    mock_sleep.assert_not_called()
+
+
+def test_should_auto_merge_skips_queued_check_run_without_sleeping():
+    repo, patches = _auto_merge_repo(
+        commit_age=0.5,
+        check_runs=[_check_run("test_code / test", status="queued", conclusion=None)],
+    )
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches) is None
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "conclusion",
+    ["failure", "cancelled", "timed_out", "action_required"],
+)
+def test_should_auto_merge_skips_failed_check_run_without_sleeping(conclusion):
+    repo, patches = _auto_merge_repo(
+        commit_age=0.5,
+        check_runs=[
+            _check_run("test_code / test", status="completed", conclusion=conclusion)
+        ],
+    )
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches) is None
+    mock_sleep.assert_not_called()
+
+
+def test_should_auto_merge_allows_skipped_and_neutral_check_runs():
+    repo, patches = _auto_merge_repo(
+        check_runs=[
+            _check_run("lint", status="completed", conclusion="success"),
+            _check_run("rust-test", status="completed", conclusion="skipped"),
+            _check_run("advisory", status="completed", conclusion="neutral"),
+        ],
+    )
+    assert _run_should_auto_merge(repo, patches) == "abc123"
+
+
+@pytest.mark.parametrize(
+    "self_name",
+    [
+        "auto_merge_pull_request",
+        "merge_pull_request / auto_merge_pull_request",
+    ],
+)
+def test_should_auto_merge_ignores_self_check_run(self_name):
+    repo, patches = _auto_merge_repo(
+        check_runs=[
+            _check_run("lint_code / lint", status="completed", conclusion="success"),
+            _check_run(self_name, status="in_progress", conclusion=None),
+        ],
+    )
+    assert _run_should_auto_merge(repo, patches) == "abc123"
+
+
+def test_should_auto_merge_bare_string_ignored_checks_not_split():
+    """A bare-string `ignored_checks` must not explode into single characters."""
+    repo, patches = _auto_merge_repo(
+        check_runs=[_check_run("a", status="in_progress", conclusion=None)],
+    )
+    assert (
+        _run_should_auto_merge(repo, patches, ignored_checks="auto_merge_pull_request")
+        is None
+    )
+
+
+def test_should_auto_merge_skips_unapproved_young_pr_without_sleeping():
+    repo, patches = _auto_merge_repo(commit_age=0.5, reviews=[], comments=[])
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches) is None
+    mock_sleep.assert_not_called()
+
+
+def test_should_auto_merge_waits_out_remaining_age_and_reverifies():
+    """A PR passing all other gates waits out the remaining age and re-verifies."""
+    repo = Repository("token", "owner/name")
+    pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    committed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", return_value=pr) as mock_pr,
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(
+            repo,
+            "get_check_runs",
+            return_value=[
+                _check_run("lint_code / lint"),
+                _check_run(
+                    "merge_pull_request / auto_merge_pull_request",
+                    status="in_progress",
+                    conclusion=None,
+                ),
+            ],
+        ) as mock_checks,
+        patch.object(
+            repo, "get_pull_request_reviews", return_value=[_review("bot", "APPROVED")]
+        ) as mock_reviews,
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result == "abc123"
+    mock_sleep.assert_called_once()
+    slept = mock_sleep.call_args.args[0]
+    assert 80 <= slept <= 95
+    assert mock_pr.call_count == 2
+    assert mock_checks.call_count == 2
+    assert mock_reviews.call_count == 2
+
+
+def test_should_auto_merge_skips_when_head_sha_changes_during_wait():
+    repo = Repository("token", "owner/name")
+    initial_pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    updated_pr = {**initial_pr, "head": {"sha": "def456"}}
+    committed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", side_effect=[initial_pr, updated_pr]),
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(repo, "get_check_runs", return_value=[]) as mock_checks,
+        patch.object(
+            repo, "get_pull_request_reviews", return_value=[_review("bot", "APPROVED")]
+        ),
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result is None
+    mock_sleep.assert_called_once()
+    # Skipped before re-fetching check runs for the stale SHA.
+    assert mock_checks.call_count == 1
+
+
+def test_should_auto_merge_skips_when_mergeable_state_degrades_during_wait():
+    repo = Repository("token", "owner/name")
+    initial_pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    dirty_pr = {**initial_pr, "mergeable_state": "dirty"}
+    committed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", side_effect=[initial_pr, dirty_pr]),
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(repo, "get_check_runs", return_value=[]),
+        patch.object(
+            repo, "get_pull_request_reviews", return_value=[_review("bot", "APPROVED")]
+        ),
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result is None
+    mock_sleep.assert_called_once()
+
+
+def test_should_auto_merge_skips_when_check_run_registers_during_wait():
+    repo = Repository("token", "owner/name")
+    pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    committed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", return_value=pr),
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(
+            repo,
+            "get_check_runs",
+            side_effect=[
+                [],
+                [_check_run("test_code / test", status="in_progress", conclusion=None)],
+            ],
+        ),
+        patch.object(
+            repo, "get_pull_request_reviews", return_value=[_review("bot", "APPROVED")]
+        ),
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result is None
+    mock_sleep.assert_called_once()
+
+
+def test_should_auto_merge_skips_when_changes_requested_during_wait():
+    repo = Repository("token", "owner/name")
+    pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    committed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", return_value=pr),
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(repo, "get_check_runs", return_value=[]),
+        patch.object(
+            repo,
+            "get_pull_request_reviews",
+            side_effect=[
+                [_review("bot", "APPROVED")],
+                [_review("bot", "APPROVED"), _review("human", "CHANGES_REQUESTED")],
+            ],
+        ),
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot", "human"], min_age_minutes=2
+        )
+    assert result is None
+    mock_sleep.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "closed"},
+        {"draft": True},
+        {"title": "feat: changed"},
+    ],
+)
+def test_should_auto_merge_skips_when_pr_becomes_ineligible_during_wait(change):
+    repo = Repository("token", "owner/name")
+    initial_pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    updated_pr = {**initial_pr, **change}
+    committed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", side_effect=[initial_pr, updated_pr]),
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(repo, "get_check_runs", return_value=[]),
+        patch.object(
+            repo, "get_pull_request_reviews", return_value=[_review("bot", "APPROVED")]
+        ),
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result is None
+    mock_sleep.assert_called_once()
+
+
+def test_should_auto_merge_marker_comment_waits_and_caches_commit_date():
+    """Marker-comment approval across an age wait caches `_head_commit_date`."""
+    repo = Repository("token", "owner/name")
+    pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    now = datetime.now(timezone.utc)
+    committed = (now - timedelta(seconds=30)).isoformat()
+    marker_comment = {
+        "user": {"login": "bot"},
+        "body": "AUTO_MERGE_APPROVED",
+        "created_at": (now - timedelta(seconds=10)).isoformat(),
+    }
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", return_value=pr),
+        patch.object(repo, "_head_commit_date", return_value=committed) as mock_date,
+        patch.object(repo, "get_check_runs", return_value=[]),
+        patch.object(repo, "get_pull_request_reviews", return_value=[]),
+        patch.object(
+            repo, "get_issue_comments", return_value=[marker_comment]
+        ) as mock_comments,
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result == "abc123"
+    mock_sleep.assert_called_once()
+    assert mock_date.call_count == 1
+    assert mock_comments.call_count == 2
+
+
+def test_should_auto_merge_skips_when_marker_comment_removed_during_wait():
+    repo = Repository("token", "owner/name")
+    pr = {
+        "number": 1,
+        "state": "open",
+        "draft": False,
+        "user": {"login": "bot"},
+        "title": "chore: bump",
+        "mergeable_state": "clean",
+        "head": {"sha": "abc123"},
+    }
+    now = datetime.now(timezone.utc)
+    committed = (now - timedelta(seconds=30)).isoformat()
+    marker_comment = {
+        "user": {"login": "bot"},
+        "body": "AUTO_MERGE_APPROVED",
+        "created_at": (now - timedelta(seconds=10)).isoformat(),
+    }
+    with (
+        patch("github_rest_api.github.time.sleep") as mock_sleep,
+        patch.object(repo, "get_pull_request", return_value=pr),
+        patch.object(repo, "_head_commit_date", return_value=committed),
+        patch.object(repo, "get_check_runs", return_value=[]),
+        patch.object(repo, "get_pull_request_reviews", return_value=[]),
+        patch.object(repo, "get_issue_comments", side_effect=[[marker_comment], []]),
+    ):
+        result = repo.should_auto_merge(
+            1, authors=["bot"], approvers=["bot"], min_age_minutes=2
+        )
+    assert result is None
+    mock_sleep.assert_called_once()
+
+
+def test_should_auto_merge_skips_future_commit_clock_skew():
+    """A commit timestamp in the future exceeds the min_age_minutes * 60 cap."""
+    repo, patches = _auto_merge_repo(commit_age=-5)
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches, min_age_minutes=2) is None
+    mock_sleep.assert_not_called()
+
+
+def test_should_auto_merge_min_age_zero_disables_age_wait():
+    repo, patches = _auto_merge_repo(commit_age=-5)
+    with patch("github_rest_api.github.time.sleep") as mock_sleep:
+        assert _run_should_auto_merge(repo, patches, min_age_minutes=0) == "abc123"
+    mock_sleep.assert_not_called()
 
 
 def test_should_auto_merge_skips_without_approval():
@@ -1343,13 +1835,23 @@ def test_auto_merge_pull_requests_merges_only_eligible():
             repo, "get_pull_requests", return_value=[_pr_item(1), _pr_item(2)]
         ),
         # should_auto_merge returns the validated SHA for #1, None for #2.
-        patch.object(repo, "should_auto_merge", side_effect=["sha1", None]),
+        patch.object(
+            repo, "should_auto_merge", side_effect=["sha1", None]
+        ) as mock_eval,
         patch.object(repo, "merge_pull_request") as mock_merge,
     ):
         merged = repo.auto_merge_pull_requests(
-            authors=["bot"], approvers=["bot"], merge_method=MergeMethod.SQUASH
+            authors=["bot"],
+            approvers=["bot"],
+            ignored_checks="custom_merge_job",
+            merge_method=MergeMethod.SQUASH,
         )
     assert merged == [1]
+    assert all(
+        call.kwargs["wait_for_age"] is True
+        and list(call.kwargs["ignored_checks"]) == ["custom_merge_job"]
+        for call in mock_eval.call_args_list
+    )
     # The merge is pinned to the SHA the gate validated.
     mock_merge.assert_called_once_with(1, MergeMethod.SQUASH, sha="sha1")
 
@@ -1377,13 +1879,34 @@ def test_auto_merge_pull_requests_dry_run_merges_nothing():
         patch.object(
             repo, "get_pull_requests", return_value=[_pr_item(1), _pr_item(2)]
         ),
-        patch.object(repo, "should_auto_merge", return_value="sha"),
+        patch.object(repo, "should_auto_merge", return_value="sha") as mock_eval,
         patch.object(repo, "merge_pull_request") as mock_merge,
     ):
         merged = repo.auto_merge_pull_requests(
             authors=["bot"], approvers=["bot"], dry_run=True
         )
     assert merged == [1, 2]
+    assert all(
+        call.kwargs["wait_for_age"] is False for call in mock_eval.call_args_list
+    )
+    mock_merge.assert_not_called()
+
+
+def test_auto_merge_pull_requests_dry_run_skips_young_pr_without_sleeping():
+    repo, patches = _auto_merge_repo(commit_age=0.5)
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        mock_sleep = stack.enter_context(patch("github_rest_api.github.time.sleep"))
+        stack.enter_context(
+            patch.object(repo, "get_pull_requests", return_value=[_pr_item(1)])
+        )
+        mock_merge = stack.enter_context(patch.object(repo, "merge_pull_request"))
+        merged = repo.auto_merge_pull_requests(
+            authors=["bot"], approvers=["bot"], dry_run=True
+        )
+    assert merged == []
+    mock_sleep.assert_not_called()
     mock_merge.assert_not_called()
 
 

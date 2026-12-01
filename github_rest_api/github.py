@@ -43,9 +43,17 @@ DEFAULT_AUTO_MERGE_MARKER = "AUTO_MERGE_APPROVED"
 DEFAULT_AUTO_MERGE_TYPES = ("build", "chore", "ci", "docs", "deps", "style")
 # A PR is only auto-merged once its head commit is at least this old, an anti-race
 # guard so a PR that momentarily reads `clean` before CI registers is not merged.
-# A just-created PR is simply deferred to the next run, never dropped, so a small
-# margin over the CI-registration latency suffices; set to 0 to disable the guard.
+# When a PR passes every other gate and is only blocked by this guard, the runner
+# waits out the remaining seconds (unless `wait_for_age=False`, e.g. under
+# `dry_run=True`) and re-verifies before merging; set to 0 to disable the guard.
 DEFAULT_MIN_AGE_MINUTES = 2
+# Check-run job names belonging to the auto-merge workflow itself. When `Merge PR`
+# runs on `pull_request_review`, GitHub attaches its own in-progress check run to
+# the PR's head SHA (either bare or as `<caller_job> / auto_merge_pull_request`),
+# so those check runs must be ignored to avoid deadlocking on ourselves.
+DEFAULT_AUTO_MERGE_IGNORED_CHECKS = ("auto_merge_pull_request",)
+# Check-run conclusions considered passing for auto-merge.
+_PASSING_CHECK_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
 
 def _validate_secret_name(name: str) -> None:
@@ -288,14 +296,69 @@ def _parse_iso(timestamp: str) -> datetime:
     return parsed
 
 
-def _old_enough(commit_iso: str, min_age_minutes: int) -> bool:
-    """Check whether a commit timestamp is at least ``min_age_minutes`` old.
+def _is_ignored_check_run(name: str, ignored_checks: Sequence[str]) -> bool:
+    """Check whether a check run's name matches an ignored job name.
 
-    :param commit_iso: An ISO-8601 UTC timestamp (e.g. ``2026-06-27T12:00:00Z``).
+    Matches either the exact job name (e.g. ``auto_merge_pull_request``) or the
+    reusable-workflow form ``<caller_job> / <job_name>`` (e.g.
+    ``merge_pull_request / auto_merge_pull_request``).
+
+    :param name: The check run's ``name`` field.
+    :param ignored_checks: Job names to ignore.
+    """
+    return any(
+        ignored and (name == ignored or name.endswith(f" / {ignored}"))
+        for ignored in ignored_checks
+    )
+
+
+def _check_runs_failure(
+    check_runs: Sequence[dict[str, Any]],
+    ignored_checks: Sequence[str] = DEFAULT_AUTO_MERGE_IGNORED_CHECKS,
+) -> str | None:
+    """Return why check runs block auto-merge, or None if every check passes.
+
+    Check runs matching ``ignored_checks`` (by default the auto-merge job itself)
+    are skipped. Every remaining check run must have ``status == "completed"``
+    and a ``conclusion`` in ``("success", "skipped", "neutral")``.
+
+    :param check_runs: Check-run payloads as returned by ``get_check_runs``.
+    :param ignored_checks: Job names to ignore.
+    """
+    incomplete: list[str] = []
+    failed: list[str] = []
+    for run in check_runs:
+        name = run.get("name") or "<unnamed>"
+        if _is_ignored_check_run(name, ignored_checks):
+            continue
+        status = run.get("status")
+        if status != "completed":
+            incomplete.append(f"{name} ({status})")
+            continue
+        conclusion = run.get("conclusion")
+        if conclusion not in _PASSING_CHECK_CONCLUSIONS:
+            failed.append(f"{name} ({conclusion})")
+    reasons: list[str] = []
+    if failed:
+        reasons.append(f"check runs did not pass: {', '.join(failed)}")
+    if incomplete:
+        reasons.append(f"check runs are still incomplete: {', '.join(incomplete)}")
+    return "; ".join(reasons) if reasons else None
+
+
+def _remaining_age_seconds(committed: datetime, min_age_minutes: int) -> float:
+    """Return seconds remaining until ``committed`` is ``min_age_minutes`` old.
+
+    Returns ``<= 0.0`` when the commit already satisfies the age gate, a positive
+    value up to ``min_age_minutes * 60`` when the commit is recent, and a value
+    greater than ``min_age_minutes * 60`` when ``committed`` is in the future
+    relative to the local clock (clock skew).
+
+    :param committed: Timezone-aware commit timestamp.
     :param min_age_minutes: The minimum age in minutes.
     """
-    committed = _parse_iso(commit_iso)
-    return datetime.now(timezone.utc) - committed >= timedelta(minutes=min_age_minutes)
+    min_age = timedelta(minutes=min_age_minutes)
+    return (committed + min_age - datetime.now(timezone.utc)).total_seconds()
 
 
 class GitHub:
@@ -772,6 +835,23 @@ class Repository(GitHub):
             pr = self.get_pull_request(pr["number"])
         return pr
 
+    def get_check_runs(self, ref: str, n: int = 0) -> list[dict[str, Any]]:
+        """List check runs for a commit SHA, branch name, or tag name.
+
+        Uses GitHub's default ``filter=latest`` so re-run checks report their
+        latest execution rather than stale failed attempts. Requires
+        ``checks: read`` permission when authenticating with a GitHub App or
+        ``GITHUB_TOKEN``.
+
+        :param ref: The commit SHA, branch name, or tag name.
+        :param n: The maximum number of check runs to return (0 means all).
+        """
+        return self._extract_all(
+            url=f"{self._url_repo}/commits/{quote(ref, safe='')}/check-runs",
+            n=n,
+            key="check_runs",
+        )
+
     def should_auto_merge(
         self,
         pr_number: int,
@@ -781,24 +861,29 @@ class Repository(GitHub):
         allowed_types: str | Sequence[str] = DEFAULT_AUTO_MERGE_TYPES,
         min_age_minutes: int = DEFAULT_MIN_AGE_MINUTES,
         marker: str = DEFAULT_AUTO_MERGE_MARKER,
+        ignored_checks: str | Sequence[str] = DEFAULT_AUTO_MERGE_IGNORED_CHECKS,
+        wait_for_age: bool = True,
     ) -> str | None:
         """Decide whether a pull request is eligible for automatic merging.
 
         All of the following must hold: the PR is not a draft; its author is in
         ``authors``; its Conventional-Commits title type is in ``allowed_types``;
-        its ``mergeable_state`` is ``clean`` (no merge conflict and no failing or
-        pending status checks); its head commit is at least ``min_age_minutes``
-        old; and it is approved either by an ``APPROVED`` review or by a
-        ``marker`` comment posted after the head commit by an approver in
-        ``approvers`` (with no outstanding ``CHANGES_REQUESTED``).
+        its ``mergeable_state`` is ``clean``; every non-ignored check run on its
+        head SHA is ``completed`` with a passing conclusion (``success``,
+        ``skipped``, or ``neutral``); it is approved either by an ``APPROVED``
+        review or by a ``marker`` comment posted after the head commit by an
+        approver in ``approvers`` (with no outstanding ``CHANGES_REQUESTED``);
+        and its head commit is at least ``min_age_minutes`` old.
 
-        The age check guards against the race where a brand-new PR momentarily
-        reads ``clean`` before its checks register; it relies on the head
-        commit's timestamp, which is trustworthy given that ``authors`` is an
-        allowlist of trusted automation.
-
-        Checks run cheapest-first, returning ``None`` (with a logged reason) on
-        the first failure so extra requests are avoided.
+        Field gates, ``mergeable_state``, check runs, and approver gates are
+        checked before the age gate so ineligible PRs skip immediately without
+        sleeping. When a PR passes every other gate and is only younger than
+        ``min_age_minutes`` (and not ahead of the local clock beyond the
+        ``min_age_minutes * 60`` second cap), this waits out the remaining
+        seconds (when ``wait_for_age`` is True) and re-fetches the PR, its
+        check runs, and its approval state to verify ``head_sha`` is unchanged,
+        ``mergeable_state`` is still ``clean``, checks still pass, and approval
+        still stands.
 
         :param pr_number: The number of the pull request.
         :param authors: Logins whose PRs are eligible for auto-merge, or a
@@ -807,8 +892,17 @@ class Repository(GitHub):
             or a single login as a bare string.
         :param allowed_types: Conventional-Commits title types eligible for
             auto-merge, or a single type as a bare string.
-        :param min_age_minutes: The minimum head-commit age in minutes.
+        :param min_age_minutes: The minimum head-commit age in minutes; set to
+            0 to disable the guard.
         :param marker: The marker substring an approver may comment to approve.
+        :param ignored_checks: Check-run job names to ignore (exact match or
+            reusable-workflow ``/ <name>`` suffix), e.g. the auto-merge
+            workflow's own running job.
+        :param wait_for_age: When True (the default), wait out the remaining
+            seconds of ``min_age_minutes`` and re-verify instead of skipping a
+            young commit that passed every other gate. Set to False (as
+            ``auto_merge_pull_requests(..., dry_run=True)`` does) to skip
+            immediately without sleeping.
         :return: The validated head SHA when the PR is eligible, else ``None``.
             Passing the SHA to ``merge_pull_request`` pins the merge to the exact
             commit checked here, so a push landing between this gate and the merge
@@ -817,6 +911,7 @@ class Repository(GitHub):
         authors = as_str_sequence(authors)
         approvers = as_str_sequence(approvers)
         allowed_types = as_str_sequence(allowed_types)
+        ignored_checks = as_str_sequence(ignored_checks)
         pr = self.get_pull_request(pr_number)
 
         def skip(reason: str) -> None:
@@ -824,33 +919,100 @@ class Repository(GitHub):
             return None
 
         # Field-only gates first; these need no extra requests.
+        if pr.get("state") not in (None, "open"):
+            return skip(f"its state is {pr.get('state')!r}")
         field_failure = _field_gate_failure(pr, authors, allowed_types)
         if field_failure:
             return skip(field_failure)
-        # Check age before mergeable_state: one commit-date fetch is cheaper than
-        # settling mergeable_state, and mergeable_state is only trustworthy once
-        # the PR is old enough for its checks to have registered.
-        committed = self._head_commit_date(pr["head"]["sha"])
-        if not _old_enough(committed, min_age_minutes):
-            return skip(f"its head commit is newer than {min_age_minutes} minutes")
         pr = self._settle_mergeable_state(pr)
         if pr.get("mergeable_state") != "clean":
             return skip(f"its mergeable_state is {pr.get('mergeable_state')!r}")
         # The head SHA is read after settling so it matches the mergeable_state
         # just validated, and is returned so the caller can pin the merge to it.
         head_sha = pr["head"]["sha"]
-        reviews = self.get_pull_request_reviews(pr_number)
-        review_states = _approver_review_states(reviews, approvers)
-        # A standing change request vetoes the merge regardless of how approval
-        # would otherwise be granted, so it is checked before the marker path.
-        if "CHANGES_REQUESTED" in review_states:
-            return skip("an approver has requested changes")
-        if "APPROVED" in review_states:
-            return head_sha
-        comments = self.get_issue_comments(pr_number)
-        if _marker_approved(comments, approvers, marker, _parse_iso(committed)):
-            return head_sha
-        return skip("it lacks an approving review or marker comment")
+        # Verify actual check runs on head_sha so repos without named required
+        # status checks still wait for running CI and reject failed checks.
+        check_failure = _check_runs_failure(
+            self.get_check_runs(head_sha), ignored_checks
+        )
+        if check_failure:
+            return skip(check_failure)
+
+        def check_approval(
+            committed_dt: datetime | None,
+        ) -> tuple[str | None, datetime | None]:
+            reviews = self.get_pull_request_reviews(pr_number)
+            review_states = _approver_review_states(reviews, approvers)
+            # A standing change request vetoes the merge regardless of how
+            # approval would otherwise be granted, so it is checked first.
+            if "CHANGES_REQUESTED" in review_states:
+                return "an approver has requested changes", committed_dt
+            if "APPROVED" in review_states:
+                return None, committed_dt
+            if committed_dt is None:
+                committed_dt = _parse_iso(self._head_commit_date(head_sha))
+            comments = self.get_issue_comments(pr_number)
+            if _marker_approved(comments, approvers, marker, committed_dt):
+                return None, committed_dt
+            return "it lacks an approving review or marker comment", committed_dt
+
+        approval_failure, committed_dt = check_approval(None)
+        if approval_failure:
+            return skip(approval_failure)
+
+        if min_age_minutes > 0:
+            if committed_dt is None:
+                committed_dt = _parse_iso(self._head_commit_date(head_sha))
+            remaining = _remaining_age_seconds(committed_dt, min_age_minutes)
+            if remaining > 0:
+                max_wait = min_age_minutes * 60
+                if remaining > max_wait:
+                    return skip(
+                        f"its head commit timestamp is in the future "
+                        f"({remaining:.1f}s remaining exceeds {max_wait}s cap)"
+                    )
+                if not wait_for_age:
+                    return skip(
+                        f"its head commit is newer than {min_age_minutes} minutes "
+                        f"({remaining:.1f}s remaining)"
+                    )
+                logger.info(
+                    "PR #%s passed all other gates; waiting %.1fs for head commit "
+                    "%s to reach %s minutes old.",
+                    pr_number,
+                    remaining,
+                    head_sha[:7],
+                    min_age_minutes,
+                )
+                time.sleep(remaining)
+                # Re-fetch and re-verify everything that could change while
+                # waiting (new commits, newly registered/failed CI, state or
+                # field edits, or a review change/dismissal).
+                pr = self.get_pull_request(pr_number)
+                if pr.get("state") not in (None, "open"):
+                    return skip(f"its state became {pr.get('state')!r} while waiting")
+                field_failure = _field_gate_failure(pr, authors, allowed_types)
+                if field_failure:
+                    return skip(f"{field_failure} after waiting")
+                if pr["head"]["sha"] != head_sha:
+                    return skip("its head commit changed while waiting")
+                pr = self._settle_mergeable_state(pr)
+                if pr["head"]["sha"] != head_sha:
+                    return skip("its head commit changed while waiting")
+                if pr.get("mergeable_state") != "clean":
+                    return skip(
+                        f"its mergeable_state became "
+                        f"{pr.get('mergeable_state')!r} after waiting"
+                    )
+                check_failure = _check_runs_failure(
+                    self.get_check_runs(head_sha), ignored_checks
+                )
+                if check_failure:
+                    return skip(f"{check_failure} after waiting")
+                approval_failure, _ = check_approval(committed_dt)
+                if approval_failure:
+                    return skip(f"{approval_failure} after waiting")
+        return head_sha
 
     def auto_merge_pull_requests(
         self,
@@ -860,6 +1022,7 @@ class Repository(GitHub):
         allowed_types: str | Sequence[str] = DEFAULT_AUTO_MERGE_TYPES,
         min_age_minutes: int = DEFAULT_MIN_AGE_MINUTES,
         marker: str = DEFAULT_AUTO_MERGE_MARKER,
+        ignored_checks: str | Sequence[str] = DEFAULT_AUTO_MERGE_IGNORED_CHECKS,
         merge_method: MergeMethod = MergeMethod.MERGE,
         dry_run: bool = False,
     ) -> list[int]:
@@ -874,16 +1037,19 @@ class Repository(GitHub):
             auto-merge, or a single type as a bare string.
         :param min_age_minutes: The minimum head-commit age in minutes.
         :param marker: The marker substring an approver may comment to approve.
+        :param ignored_checks: Check-run job names to ignore (exact match or
+            reusable-workflow ``/ <name>`` suffix).
         :param merge_method: The merge method to use (``merge``, ``squash`` or
             ``rebase``).
-        :param dry_run: When True, eligible PRs are logged and returned but not
-            merged.
+        :param dry_run: When True, eligible PRs are logged and returned without
+            waiting out the age gate or merging.
         :return: The numbers of the PRs that were merged (or, under ``dry_run``,
             that would have been merged).
         """
         authors = as_str_sequence(authors)
         approvers = as_str_sequence(approvers)
         allowed_types = as_str_sequence(allowed_types)
+        ignored_checks = as_str_sequence(ignored_checks)
         eligible = []
         for pr in self.get_pull_requests():
             number = pr["number"]
@@ -905,6 +1071,8 @@ class Repository(GitHub):
                     allowed_types=allowed_types,
                     min_age_minutes=min_age_minutes,
                     marker=marker,
+                    ignored_checks=ignored_checks,
+                    wait_for_age=not dry_run,
                 )
                 if sha is None:
                     continue
