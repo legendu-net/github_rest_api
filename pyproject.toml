@@ -8,14 +8,9 @@ version = "0.58.0"
 description = "Simple wrapper of GitHub REST APIs."
 readme = "README.md"
 authors = [ { name = "Ben Du", email = "longendu@yahoo.com" } ]
-# 3.12.7 rather than 3.12: earlier patch releases decide whether a required
-# mutually exclusive argparse group was satisfied by comparing the parsed value
-# against the default with `is`, so an explicitly empty option is mistaken for
-# an absent one.
-requires-python = ">=3.12.7,<4"
+requires-python = ">=3.13,<4"
 classifiers = [
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
 ]

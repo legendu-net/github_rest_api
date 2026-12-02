@@ -127,7 +127,7 @@ def test_list_tracked_files_survives_a_non_utf8_filename(tmp_path):
 
 
 def test_list_tracked_files_ignores_eilseq_from_stat(tmp_path):
-    # On macOS APFS with Python 3.12, `Path.exists()` re-raises `EILSEQ` when
+    # On macOS APFS with Python <3.14, `Path.exists()` re-raises `EILSEQ` when
     # `os.stat()` sees a non-UTF-8 path; `os.path.exists()` swallows it and
     # omits the entry while preserving valid sibling files.
     from dulwich.index import IndexEntry

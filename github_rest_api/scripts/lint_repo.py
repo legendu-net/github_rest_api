@@ -63,7 +63,7 @@ def list_tracked_files(root: Path) -> list[str]:
     try:
         # `surrogateescape` so a non-UTF-8 filename (which git tracks fine)
         # doesn't crash the whole run; it just won't print legibly.
-        # Use `os.path.exists` rather than `Path.exists()` because Python 3.12's
+        # Use `os.path.exists` rather than `Path.exists()` because Python <3.14's
         # `Path.exists()` re-raises `EILSEQ` (e.g. non-UTF-8 paths on macOS APFS).
         return sorted(
             path
