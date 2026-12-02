@@ -224,14 +224,25 @@ def _field_gate_failure(
 
 
 def _approver_review_states(
-    reviews: Sequence[dict[str, Any]], approvers: Sequence[str]
+    reviews: Sequence[dict[str, Any]],
+    approvers: Sequence[str],
+    head_sha: str,
 ) -> set[str]:
     """Return the set of latest decisive review states among allowlisted reviewers.
 
     Only the latest decisive review per reviewer is kept. ``APPROVED``,
     ``CHANGES_REQUESTED`` and ``DISMISSED`` are decisive (so a later
-    ``DISMISSED`` clears an earlier approval), while ``COMMENTED`` and
-    ``PENDING`` are ignored (a comment does not revoke an approval).
+    ``DISMISSED`` clears an earlier approval or change request), while
+    ``COMMENTED`` and ``PENDING`` are ignored (a comment does not revoke an
+    approval).
+
+    An ``APPROVED`` review only counts as ``"APPROVED"`` when its
+    ``commit_id`` matches ``head_sha`` (missing or mismatched ``commit_id``
+    values fail closed). A stale ``APPROVED`` review (for an older commit)
+    still clears any earlier ``CHANGES_REQUESTED`` from the same reviewer,
+    without granting approval for ``head_sha``. By contrast, a standing
+    ``CHANGES_REQUESTED`` persists across new commits until that reviewer
+    submits a later ``APPROVED`` or ``DISMISSED`` review.
 
     Returning the set (rather than a single approved/not-approved boolean) lets
     the caller treat ``CHANGES_REQUESTED`` as a veto independently of how
@@ -240,6 +251,8 @@ def _approver_review_states(
 
     :param reviews: Reviews as returned by ``get_pull_request_reviews``.
     :param approvers: Logins whose reviews are trusted for auto-merge.
+    :param head_sha: Current head commit SHA that ``APPROVED`` reviews must
+        match.
     """
     approver_set = _normalized_logins(approvers)
     # Reviews are returned in chronological order, so a later decisive entry
@@ -248,12 +261,18 @@ def _approver_review_states(
     for review in reviews:
         login = _login(review)
         state = review.get("state")
-        if _in_allowlist(login, approver_set) and state in (
-            "APPROVED",
-            "CHANGES_REQUESTED",
-            "DISMISSED",
-        ):
-            latest[login.lower()] = state
+        if not _in_allowlist(login, approver_set):
+            continue
+        key = login.lower()
+        if state == "APPROVED":
+            if head_sha and review.get("commit_id") == head_sha:
+                latest[key] = "APPROVED"
+            else:
+                # A stale approval still clears an earlier CHANGES_REQUESTED
+                # from this reviewer, but does not approve head_sha.
+                latest.pop(key, None)
+        elif state in ("CHANGES_REQUESTED", "DISMISSED"):
+            latest[key] = state
     return set(latest.values())
 
 
@@ -871,9 +890,10 @@ class Repository(GitHub):
         its ``mergeable_state`` is ``clean``; every non-ignored check run on its
         head SHA is ``completed`` with a passing conclusion (``success``,
         ``skipped``, or ``neutral``); it is approved either by an ``APPROVED``
-        review or by a ``marker`` comment posted after the head commit by an
-        approver in ``approvers`` (with no outstanding ``CHANGES_REQUESTED``);
-        and its head commit is at least ``min_age_minutes`` old.
+        review on the head commit or by a ``marker`` comment posted after the
+        head commit by an approver in ``approvers`` (with no outstanding
+        ``CHANGES_REQUESTED``); and its head commit is at least
+        ``min_age_minutes`` old.
 
         Field gates, ``mergeable_state``, check runs, and approver gates are
         checked before the age gate so ineligible PRs skip immediately without
@@ -942,7 +962,7 @@ class Repository(GitHub):
             committed_dt: datetime | None,
         ) -> tuple[str | None, datetime | None]:
             reviews = self.get_pull_request_reviews(pr_number)
-            review_states = _approver_review_states(reviews, approvers)
+            review_states = _approver_review_states(reviews, approvers, head_sha)
             # A standing change request vetoes the merge regardless of how
             # approval would otherwise be granted, so it is checked first.
             if "CHANGES_REQUESTED" in review_states:

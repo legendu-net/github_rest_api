@@ -971,51 +971,104 @@ def test_field_gate_failure_rejects(pr):
     assert _field_gate_failure(pr, ["bot"], ("chore",)) is not None
 
 
-def _review(login, state):
-    return {"user": {"login": login}, "state": state}
+def _review(login, state, commit_id: str | None = "abc123"):
+    review = {"user": {"login": login}, "state": state}
+    if commit_id is not None:
+        review["commit_id"] = commit_id
+    return review
 
 
 def test_approver_review_states_approved():
-    assert _approver_review_states([_review("bot", "APPROVED")], ["bot"]) == {
+    assert _approver_review_states([_review("bot", "APPROVED")], ["bot"], "abc123") == {
         "APPROVED"
     }
 
 
 def test_approver_review_states_ignores_non_approvers():
-    assert _approver_review_states([_review("stranger", "APPROVED")], ["bot"]) == set()
+    assert (
+        _approver_review_states([_review("stranger", "APPROVED")], ["bot"], "abc123")
+        == set()
+    )
 
 
 def test_approver_review_states_uses_latest_state_per_login():
     # A later APPROVED overrides an earlier CHANGES_REQUESTED for the same login.
     reviews = [_review("bot", "CHANGES_REQUESTED"), _review("bot", "APPROVED")]
-    assert _approver_review_states(reviews, ["bot"]) == {"APPROVED"}
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"APPROVED"}
 
 
 def test_approver_review_states_latest_changes_requested():
     reviews = [_review("bot", "APPROVED"), _review("bot", "CHANGES_REQUESTED")]
-    assert _approver_review_states(reviews, ["bot"]) == {"CHANGES_REQUESTED"}
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"CHANGES_REQUESTED"}
 
 
 def test_approver_review_states_combines_multiple_approvers():
     reviews = [_review("bot", "APPROVED"), _review("human", "CHANGES_REQUESTED")]
-    assert _approver_review_states(reviews, ["bot", "human"]) == {
+    assert _approver_review_states(reviews, ["bot", "human"], "abc123") == {
         "APPROVED",
         "CHANGES_REQUESTED",
     }
 
 
 def test_approver_review_states_ignores_commented_reviews():
-    assert _approver_review_states([_review("bot", "COMMENTED")], ["bot"]) == set()
+    assert (
+        _approver_review_states([_review("bot", "COMMENTED")], ["bot"], "abc123")
+        == set()
+    )
 
 
 def test_approver_review_states_dismissed_clears_earlier_approval():
     reviews = [_review("bot", "APPROVED"), _review("bot", "DISMISSED")]
-    assert _approver_review_states(reviews, ["bot"]) == {"DISMISSED"}
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"DISMISSED"}
 
 
 def test_approver_review_states_comment_does_not_clear_approval():
     reviews = [_review("bot", "APPROVED"), _review("bot", "COMMENTED")]
-    assert _approver_review_states(reviews, ["bot"]) == {"APPROVED"}
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"APPROVED"}
+
+
+def test_approver_review_states_ignores_stale_approval():
+    reviews = [_review("bot", "APPROVED", commit_id="oldsha")]
+    assert _approver_review_states(reviews, ["bot"], "abc123") == set()
+
+
+def test_approver_review_states_missing_or_none_commit_id_fails_closed():
+    reviews_missing = [_review("bot", "APPROVED", commit_id=None)]
+    reviews_none = [{"user": {"login": "bot"}, "state": "APPROVED", "commit_id": None}]
+    assert _approver_review_states(reviews_missing, ["bot"], "abc123") == set()
+    assert _approver_review_states(reviews_none, ["bot"], "abc123") == set()
+    assert _approver_review_states([_review("bot", "APPROVED")], ["bot"], "") == set()
+
+
+def test_approver_review_states_changes_requested_persists_across_commits():
+    reviews = [_review("bot", "CHANGES_REQUESTED", commit_id="oldsha")]
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"CHANGES_REQUESTED"}
+
+
+def test_approver_review_states_stale_approval_clears_earlier_changes_requested():
+    # Reviewer requested changes on commit A, then approved commit A, then commit B
+    # was pushed: CHANGES_REQUESTED is cleared, and approval on A is stale for B.
+    reviews = [
+        _review("bot", "CHANGES_REQUESTED", commit_id="oldsha"),
+        _review("bot", "APPROVED", commit_id="oldsha"),
+    ]
+    assert _approver_review_states(reviews, ["bot"], "abc123") == set()
+
+
+def test_approver_review_states_dismissed_on_older_commit_clears_changes_requested():
+    reviews = [
+        _review("bot", "CHANGES_REQUESTED", commit_id="oldsha"),
+        _review("bot", "DISMISSED", commit_id="oldsha"),
+    ]
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"DISMISSED"}
+
+
+def test_approver_review_states_fresh_approval_supersedes_older_changes_requested():
+    reviews = [
+        _review("bot", "CHANGES_REQUESTED", commit_id="oldsha"),
+        _review("bot", "APPROVED", commit_id="abc123"),
+    ]
+    assert _approver_review_states(reviews, ["bot"], "abc123") == {"APPROVED"}
 
 
 _HEAD_COMMITTED = datetime(2026, 6, 28, 12, 0, tzinfo=timezone.utc)
@@ -1768,6 +1821,55 @@ def test_should_auto_merge_changes_requested_vetoes_marker_comment():
         comments=[{"user": {"login": "bot"}, "body": "AUTO_MERGE_APPROVED"}],
     )
     assert _run_should_auto_merge(repo, patches) is None
+
+
+def test_should_auto_merge_skips_stale_approval():
+    repo, patches = _auto_merge_repo(
+        reviews=[_review("bot", "APPROVED", commit_id="oldsha")],
+        comments=[],
+    )
+    assert _run_should_auto_merge(repo, patches) is None
+
+
+def test_should_auto_merge_stale_approval_allows_marker_comment_fallback():
+    repo, patches = _auto_merge_repo(
+        reviews=[_review("bot", "APPROVED", commit_id="oldsha")],
+        comments=[
+            {
+                "user": {"login": "bot"},
+                "body": "AUTO_MERGE_APPROVED",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    )
+    assert _run_should_auto_merge(repo, patches) == "abc123"
+
+
+def test_should_auto_merge_older_changes_requested_still_vetoes():
+    repo, patches = _auto_merge_repo(
+        reviews=[
+            _review("human", "CHANGES_REQUESTED", commit_id="oldsha"),
+            _review("bot", "APPROVED", commit_id="abc123"),
+        ],
+    )
+    assert _run_should_auto_merge(repo, patches, approvers=["bot", "human"]) is None
+
+
+def test_should_auto_merge_cleared_changes_requested_with_stale_approval_and_marker():
+    repo, patches = _auto_merge_repo(
+        reviews=[
+            _review("bot", "CHANGES_REQUESTED", commit_id="oldsha"),
+            _review("bot", "APPROVED", commit_id="oldsha"),
+        ],
+        comments=[
+            {
+                "user": {"login": "bot"},
+                "body": "AUTO_MERGE_APPROVED",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    )
+    assert _run_should_auto_merge(repo, patches) == "abc123"
 
 
 def test_settle_mergeable_state_retries_until_settled():
