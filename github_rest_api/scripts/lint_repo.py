@@ -63,12 +63,14 @@ def list_tracked_files(root: Path) -> list[str]:
     try:
         # `surrogateescape` so a non-UTF-8 filename (which git tracks fine)
         # doesn't crash the whole run; it just won't print legibly.
+        # Use `os.path.exists` rather than `Path.exists()` because Python 3.12's
+        # `Path.exists()` re-raises `EILSEQ` (e.g. non-UTF-8 paths on macOS APFS).
         return sorted(
             path
             for name, entry in repo.open_index().items()
             # A conflicted entry (mid-merge) has no single mode; keep it.
             if not (isinstance(entry, IndexEntry) and stat.S_ISLNK(entry.mode))
-            and (root / (path := name.decode(errors="surrogateescape"))).exists()
+            and os.path.exists(root / (path := name.decode(errors="surrogateescape")))
         )
     finally:
         repo.close()
