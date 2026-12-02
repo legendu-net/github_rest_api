@@ -28,7 +28,7 @@ on:
       - submitted
   # Backstop for anything the event triggers miss.
   schedule:
-    - cron: '17 */4 * * *'
+    - cron: '39 1-23/4 * * *'
       timezone: 'America/Los_Angeles'
   # Manual escape hatch. Run with `dry_run` to have the tool log its per-PR
   # `Skipping auto-merge of PR #N: <reason>` verdicts without merging anything,
