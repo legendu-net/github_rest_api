@@ -1,3 +1,4 @@
+import errno
 import os
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -87,7 +88,7 @@ def test_list_tracked_files_survives_a_non_utf8_filename(tmp_path):
 
     porcelain.init(str(tmp_path))
     raw_name = b"caf\xe9.py"
-    (tmp_path / raw_name.decode(errors="surrogateescape")).write_bytes(b"")
+    bad_path = tmp_path / raw_name.decode(errors="surrogateescape")
     with Repo(str(tmp_path)) as repo:
         index = repo.open_index()
         index[raw_name] = IndexEntry(
@@ -102,9 +103,68 @@ def test_list_tracked_files_survives_a_non_utf8_filename(tmp_path):
             sha=ObjectID(b"0" * 40),
         )
         index.write()
-    files = list_tracked_files(tmp_path)
+    try:
+        bad_path.write_bytes(b"")
+    except (OSError, UnicodeEncodeError) as exc:
+        if isinstance(exc, OSError) and exc.errno not in (errno.EILSEQ, errno.EINVAL):
+            raise
+        # Filesystems like macOS APFS (EILSEQ) and Windows (UnicodeEncodeError)
+        # reject non-UTF-8 filenames on disk. Verify `list_tracked_files` still
+        # survives the index entry without raising (omitting the absent file),
+        # and still returns the surrogate-escaped path when the file is treated
+        # as present.
+        assert list_tracked_files(tmp_path) == []
+        real_exists = os.path.exists
+        with patch(
+            "github_rest_api.scripts.lint_repo.os.path.exists",
+            side_effect=lambda p: True if p == bad_path else real_exists(p),
+        ):
+            files = list_tracked_files(tmp_path)
+    else:
+        files = list_tracked_files(tmp_path)
     assert len(files) == 1
     assert files[0].encode(errors="surrogateescape") == raw_name
+
+
+def test_list_tracked_files_ignores_eilseq_from_stat(tmp_path):
+    # On macOS APFS with Python <3.14, `Path.exists()` re-raises `EILSEQ` when
+    # `os.stat()` sees a non-UTF-8 path; `os.path.exists()` swallows it and
+    # omits the entry while preserving valid sibling files.
+    from dulwich.index import IndexEntry
+    from dulwich.objects import ObjectID
+
+    _init_repo(tmp_path, {"good.py": ""})
+    raw_name = b"caf\xe9.py"
+    bad_path = tmp_path / raw_name.decode(errors="surrogateescape")
+    with Repo(str(tmp_path)) as repo:
+        index = repo.open_index()
+        index[raw_name] = IndexEntry(
+            ctime=0,
+            mtime=0,
+            dev=0,
+            ino=0,
+            mode=0o100644,
+            uid=0,
+            gid=0,
+            size=0,
+            sha=ObjectID(b"0" * 40),
+        )
+        index.write()
+
+    real_stat = os.stat
+    eilseq_raised = False
+
+    def fake_stat(path, *args, **kwargs):
+        nonlocal eilseq_raised
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(bad_path):
+            eilseq_raised = True
+            raise OSError(errno.EILSEQ, "Illegal byte sequence", path)
+        return real_stat(path, *args, **kwargs)
+
+    with patch("os.stat", side_effect=fake_stat):
+        assert list_tracked_files(tmp_path) == ["good.py"]
+    if os.name == "posix":
+        assert eilseq_raised
 
 
 def test_detect_languages_python_project_takes_precedence_over_scripts():
