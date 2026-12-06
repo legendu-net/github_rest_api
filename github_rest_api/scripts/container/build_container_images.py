@@ -1,11 +1,14 @@
 import argparse
 import datetime
+import logging
+import os
 import subprocess as sp
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+import requests
 import yaml
 from dulwich.diff_tree import tree_changes
 from dulwich.errors import NotGitRepository
@@ -15,6 +18,12 @@ from dulwich.repo import Repo
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from github_rest_api.utils import as_str_sequence
+
+logger = logging.getLogger(__name__)
+
+QUAY_API_BASE = "https://quay.io/api/v1"
+_ENSURED_QUAY_REPOS: set[tuple[str, str]] = set()
+_QUAY_AUTH_FAILED_NAMESPACES: set[tuple[str, str]] = set()
 
 
 def _get_commit(name: bytes) -> bytes:
@@ -107,6 +116,158 @@ def _tag_date(tag: str) -> str:
     return tag + datetime.datetime.now(tz=datetime.timezone.utc).strftime("_%m%d%H")
 
 
+def _parse_quay_repo(image: str) -> tuple[str, str] | None:
+    """Parse ``(namespace, repo)`` from a ``quay.io/<namespace>/<repo>`` image ref."""
+    ref = image.split("@", 1)[0]
+    parts = ref.split("/")
+    if len(parts) != 3 or parts[0].lower() != "quay.io":
+        return None
+    namespace = parts[1].strip()
+    repo = parts[2].split(":", 1)[0].strip()
+    if not namespace or not repo:
+        return None
+    return namespace, repo
+
+
+def ensure_quay_repo(
+    image: str,
+    token: str | None = None,
+    quay_username: str | None = None,
+    ensured_repos: set[tuple[str, str]] | None = None,
+    timeout: int = 30,
+) -> None:
+    """Ensure a public Quay.io repository exists before pushing an image.
+
+    Skips silently for non-Quay images or when no API token is available.
+    On HTTP 401/403 or transient API errors, logs a warning and returns so the
+    subsequent container push can proceed normally.
+    """
+    parsed = _parse_quay_repo(image)
+    if parsed is None:
+        return
+    cache = _ENSURED_QUAY_REPOS if ensured_repos is None else ensured_repos
+    if parsed in cache:
+        return
+    resolved_token = (
+        token or os.environ.get("QUAY_API_TOKEN") or os.environ.get("QUAY_TOKEN")
+    )
+    if not resolved_token:
+        return
+
+    namespace, repo = parsed
+    auth_key = (namespace, resolved_token)
+    if ensured_repos is None and auth_key in _QUAY_AUTH_FAILED_NAMESPACES:
+        return
+
+    headers = {"Authorization": f"Bearer {resolved_token}"}
+    repo_url = f"{QUAY_API_BASE}/repository/{namespace}/{repo}"
+
+    try:
+        resp = requests.get(repo_url, headers=headers, timeout=timeout)
+    except requests.RequestException as exc:
+        logger.warning(
+            "Failed to check Quay.io repository %s/%s: %s", namespace, repo, exc
+        )
+        return
+
+    if resp.status_code == 200:
+        cache.add(parsed)
+        return
+    if resp.status_code not in (401, 403, 404):
+        logger.warning(
+            "Unexpected HTTP %s checking Quay.io repository %s/%s: %s",
+            resp.status_code,
+            namespace,
+            repo,
+            resp.text,
+        )
+        return
+
+    try:
+        create_resp = requests.post(
+            f"{QUAY_API_BASE}/repository",
+            headers=headers,
+            json={
+                "namespace": namespace,
+                "repository": repo,
+                "visibility": "public",
+                "description": "",
+            },
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        logger.warning(
+            "Failed to create Quay.io repository %s/%s: %s", namespace, repo, exc
+        )
+        return
+
+    if create_resp.status_code == 400 and "already exists" in create_resp.text.lower():
+        # Repository was created concurrently; skip robot permission grant since
+        # it was not newly created by this run.
+        cache.add(parsed)
+        return
+    if create_resp.status_code in (401, 403):
+        cache.add(parsed)
+        if ensured_repos is None:
+            _QUAY_AUTH_FAILED_NAMESPACES.add(auth_key)
+        logger.warning(
+            "Cannot create Quay.io repository %s/%s (HTTP %s). "
+            "Creating a Quay.io repository requires an OAuth2 Application Token "
+            "with 'repo:create' scope (set QUAY_API_TOKEN, or use '$oauthtoken' "
+            "as QUAY_USERNAME with an OAuth2 token in QUAY_TOKEN), rather than "
+            "a robot account password. Proceeding with push.",
+            namespace,
+            repo,
+            create_resp.status_code,
+        )
+        return
+    if create_resp.status_code != 201:
+        logger.warning(
+            "Unexpected HTTP %s creating Quay.io repository %s/%s: %s",
+            create_resp.status_code,
+            namespace,
+            repo,
+            create_resp.text,
+        )
+        return
+
+    cache.add(parsed)
+    print(f"Created public Quay.io repository: {namespace}/{repo}", flush=True)
+
+    resolved_user = (
+        quay_username
+        if quay_username is not None
+        else os.environ.get("QUAY_USERNAME", "")
+    ).strip()
+    if "+" in resolved_user and resolved_user != "$oauthtoken":
+        perm_url = f"{repo_url}/permissions/user/{resolved_user}"
+        try:
+            perm_resp = requests.put(
+                perm_url,
+                headers=headers,
+                json={"role": "write"},
+                timeout=timeout,
+            )
+            if perm_resp.status_code not in (200, 201, 204):
+                logger.warning(
+                    "Failed to grant write permission on %s/%s to robot %s "
+                    "(HTTP %s; token may lack 'repo:admin' scope): %s",
+                    namespace,
+                    repo,
+                    resolved_user,
+                    perm_resp.status_code,
+                    perm_resp.text,
+                )
+        except requests.RequestException as exc:
+            logger.warning(
+                "Failed to grant write permission on %s/%s to robot %s: %s",
+                namespace,
+                repo,
+                resolved_user,
+                exc,
+            )
+
+
 @retry(
     stop=stop_after_attempt(3), wait=wait_exponential(multiplier=60, min=60, max=300)
 )
@@ -123,6 +284,7 @@ def _build_image(
     tags: str | list[str],
     tool: str = "podman",
     registry: str = "quay.io/legendu",
+    quay_api_token: str | None = None,
 ):
     if isinstance(tags, str):
         tags = [tags]
@@ -134,7 +296,9 @@ def _build_image(
         cmd.append(f"{image}:{tag}")
     sp.run(cmd, shell=False, check=True)
     for tag in tags:
-        _push_image(f"{image}:{tag}", tool=tool)
+        tagged_image = f"{image}:{tag}"
+        ensure_quay_repo(tagged_image, token=quay_api_token)
+        _push_image(tagged_image, tool=tool)
 
 
 def _validate_paths_exist(paths: Sequence[str], label: str) -> None:
@@ -152,6 +316,7 @@ def build_images(
     paths_monitoring: Sequence[str] = (),
     tool: str = "podman",
     registry: str = "quay.io/legendu",
+    quay_api_token: str | None = None,
 ):
     image_dirs = as_str_sequence(image_dirs)
     paths_monitoring = as_str_sequence(paths_monitoring)
@@ -172,7 +337,13 @@ def build_images(
     failures = []
     for image_dir in image_dirs:
         try:
-            _build_image(image_dir, tags=tags, tool=tool, registry=registry)
+            _build_image(
+                image_dir,
+                tags=tags,
+                tool=tool,
+                registry=registry,
+                quay_api_token=quay_api_token,
+            )
         except (sp.CalledProcessError, FileNotFoundError) as e:
             print(f"Error building {image_dir}: {e}", flush=True)
             failures.append(image_dir)
@@ -243,6 +414,16 @@ def parse_args():
         metavar="PATH",
         help="Extra paths to monitor for changes in addition to the image directories.",
     )
+    parser.add_argument(
+        "--quay-api-token",
+        dest="quay_api_token",
+        default=None,
+        help=(
+            "Quay.io OAuth2 API token for on-demand public repository creation "
+            "(prefer setting the QUAY_API_TOKEN or QUAY_TOKEN env var instead of "
+            "passing a secret on the command line)."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -272,6 +453,7 @@ def main() -> int:
             paths_monitoring=args.paths_monitoring,
             tool=args.tool,
             registry=args.registry,
+            quay_api_token=args.quay_api_token,
         )
     except Exception as e:
         print(str(e), file=sys.stderr)
