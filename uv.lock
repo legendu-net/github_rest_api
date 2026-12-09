@@ -568,6 +568,7 @@ version = "0.59.0"
 source = { editable = "." }
 dependencies = [
     { name = "dulwich" },
+    { name = "packaging" },
     { name = "psutil" },
     { name = "pynacl" },
     { name = "pyyaml" },
@@ -595,6 +596,7 @@ dev = [
 requires-dist = [
     { name = "dulwich", specifier = ">=0.25.1" },
     { name = "litellm", marker = "extra == 'ai'", specifier = ">=1.50" },
+    { name = "packaging", specifier = ">=24" },
     { name = "psutil", specifier = ">=5.9.4" },
     { name = "pynacl", specifier = ">=1.5" },
     { name = "pyyaml", specifier = ">=6" },

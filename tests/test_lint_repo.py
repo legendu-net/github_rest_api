@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -8,6 +9,7 @@ from dulwich import porcelain
 from dulwich.repo import Repo
 
 from github_rest_api.scripts.lint_repo import (
+    DEFAULT_PYTHON_VERSIONS,
     LANGUAGES,
     Check,
     _check_pep723_script_types,
@@ -30,10 +32,12 @@ from github_rest_api.scripts.lint_repo import (
     build_rust_scripts_checks,
     build_test_checks,
     detect_languages,
+    detect_repo,
     lint_repo,
     list_tracked_files,
     main,
     parse_args,
+    resolve_python_versions,
     run_check,
     run_checks,
 )
@@ -1151,3 +1155,290 @@ def test_build_markdown_checks_resolves_relative_root_for_subprocess_cwd(
     monkeypatch.setenv("PATH", "/nonexistent")
     checks = build_markdown_checks(["README.md"], root=Path("sub"))
     assert run_check(checks[0], cwd=Path("sub")) == "pass"
+
+
+# --- --python ---------------------------------------------------------------
+
+
+def test_build_python_project_test_checks_with_python():
+    checks = build_python_project_test_checks(python="3.14")
+    by_name = {c.name: c.command for c in checks}
+    assert by_name["python-project: uv sync"] == [
+        "uv",
+        "sync",
+        "--all-extras",
+        "--python",
+        "3.14",
+    ]
+    assert by_name["python-project: pytest"] == [
+        "uv",
+        "run",
+        "--python",
+        "3.14",
+        "pytest",
+    ]
+
+
+def test_build_python_project_checks_with_python():
+    checks = build_python_project_checks(python="3.14")
+    by_name = {c.name: c.command for c in checks}
+    assert by_name["python-project: uv sync"] == [
+        "uv",
+        "sync",
+        "--all-extras",
+        "--python",
+        "3.14",
+    ]
+    assert by_name["python-project: pyproject-fmt"] == [
+        "uv",
+        "run",
+        "--python",
+        "3.14",
+        "pyproject-fmt",
+        "--check",
+        "pyproject.toml",
+    ]
+    assert by_name["python-project: ruff format"] == [
+        "uv",
+        "run",
+        "--python",
+        "3.14",
+        "ruff",
+        "format",
+        "--check",
+        "./",
+    ]
+    assert by_name["python-project: ruff check"] == [
+        "uv",
+        "run",
+        "--python",
+        "3.14",
+        "ruff",
+        "check",
+    ]
+    assert by_name["python-project: ty check"] == [
+        "uv",
+        "run",
+        "--python",
+        "3.14",
+        "ty",
+        "check",
+    ]
+    assert by_name["python-project: deptry"] == [
+        "uv",
+        "run",
+        "--python",
+        "3.14",
+        "deptry",
+        ".",
+    ]
+
+
+def test_build_python_project_test_checks_rejects_empty_python():
+    with pytest.raises(ValueError, match="--python"):
+        build_python_project_test_checks(python="   ")
+
+
+@patch("github_rest_api.scripts.lint_repo.run_checks", return_value=[])
+def test_lint_repo_test_only_passes_python_to_uv(mock_run_checks, tmp_path):
+    _init_repo(tmp_path, {"pyproject.toml": "[project]\nname = 'demo'\n"})
+    lint_repo(root=tmp_path, languages=["python"], test_only=True, python="3.14")
+    checks = mock_run_checks.call_args.args[0]
+    assert [c.command for c in checks] == [
+        ["uv", "sync", "--all-extras", "--python", "3.14"],
+        ["uv", "run", "--python", "3.14", "pytest"],
+    ]
+
+
+def test_lint_repo_rejects_blank_python_even_without_python_files(tmp_path):
+    _init_repo(tmp_path, {"a.sh": ""})
+    with pytest.raises(ValueError, match="--python"):
+        lint_repo(root=tmp_path, python="")
+
+
+def test_parse_args_python_default_and_value():
+    assert parse_args([]).python is None
+    assert parse_args(["--python", "3.14"]).python == "3.14"
+
+
+@patch("github_rest_api.scripts.lint_repo.lint_repo", return_value=[])
+def test_main_passes_python_through(mock_lint_repo, monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["lint_repo", "--test-only", "--languages", "python", "--python", "3.14"],
+    )
+    assert main() == 0
+    kwargs = mock_lint_repo.call_args.kwargs
+    assert kwargs["test_only"] is True
+    assert kwargs["languages"] == ["python"]
+    assert kwargs["python"] == "3.14"
+
+
+# --- --detect / --github-output / resolve_python_versions -------------------
+
+
+@pytest.mark.parametrize(
+    ("toml_content", "expected"),
+    [
+        ("", list(DEFAULT_PYTHON_VERSIONS)),
+        ("[project]\nname = 'demo'\n", list(DEFAULT_PYTHON_VERSIONS)),
+        ("[project]\nrequires-python = '>=3.12.7,<4'\n", ["3.13", "3.14", "3.15"]),
+        ("[project]\nrequires-python = '>=3.13.2'\n", ["3.13", "3.14", "3.15"]),
+        ("[project]\nrequires-python = '>=3.14'\n", ["3.14", "3.15"]),
+        ("[project]\nrequires-python = '~=3.14'\n", ["3.14", "3.15"]),
+        ("[project]\nrequires-python = '~=3.14.0'\n", ["3.14"]),
+        ("[project]\nrequires-python = '!=3.14.*'\n", ["3.13", "3.15"]),
+        ("[project]\nrequires-python = '==3.14.5'\n", ["3.14"]),
+        ("[project]\nrequires-python = '>=3.13,<3.15'\n", ["3.13", "3.14"]),
+    ],
+)
+def test_resolve_python_versions_specifiers(tmp_path, toml_content, expected):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(toml_content, encoding="utf-8")
+    assert resolve_python_versions(pyproject) == expected
+
+
+@pytest.mark.parametrize(
+    ("toml_content", "match"),
+    [
+        ("[project]\nrequires-python = 3.14\n", "Invalid project.requires-python"),
+        (
+            "[project]\nrequires-python = 'not-a-specifier'\n",
+            "Invalid project.requires-python",
+        ),
+        ("[project]\nrequires-python = '>=3.16'\n", "No candidate Python versions"),
+        ("[project]\nrequires-python = '<3.13'\n", "No candidate Python versions"),
+    ],
+)
+def test_resolve_python_versions_errors(tmp_path, toml_content, match):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(toml_content, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        resolve_python_versions(pyproject)
+
+
+def test_detect_repo_python_project_and_other_languages(tmp_path):
+    _init_repo(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'demo'\nrequires-python = '>=3.14'\n",
+            "scripts/tool.rs": "fn main() {}\n",
+        },
+    )
+    info = detect_repo(tmp_path)
+    assert info == {
+        "python": "project",
+        "python_versions": ["3.14", "3.15"],
+        "rust": "scripts",
+        "golang": "",
+        "bash": "",
+        "fish": "",
+        "lua": "",
+        "markdown": "",
+    }
+
+
+def test_detect_repo_non_project_python_has_empty_python_versions(tmp_path):
+    _init_repo(tmp_path, {"script.py": "print('hi')\n", "go.mod": "module demo\n"})
+    info = detect_repo(tmp_path)
+    assert info["python"] == "scripts"
+    assert info["python_versions"] == []
+    assert info["golang"] == "module"
+    assert info["rust"] == ""
+
+
+def test_detect_repo_writes_github_output(tmp_path, monkeypatch):
+    _init_repo(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'demo'\nrequires-python = '>=3.14'\n",
+            "scripts/tool.rs": "fn main() {}\n",
+        },
+    )
+    out_file = tmp_path / "github_output.txt"
+    out_file.write_text("existing=1\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+
+    detect_repo(tmp_path, github_output=True)
+
+    lines = out_file.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "existing=1",
+        "python=project",
+        'python-versions=["3.14","3.15"]',
+        "rust=scripts",
+        "golang=",
+        "bash=",
+        "fish=",
+        "lua=",
+        "markdown=",
+    ]
+
+
+def test_detect_repo_github_output_requires_env_var(tmp_path, monkeypatch):
+    _init_repo(tmp_path, {"a.sh": ""})
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    with pytest.raises(ValueError, match="GITHUB_OUTPUT"):
+        detect_repo(tmp_path, github_output=True)
+
+
+def test_parse_args_detect_and_github_output():
+    args = parse_args([])
+    assert args.detect is False
+    assert args.github_output is False
+    assert parse_args(["--detect"]).detect is True
+    assert parse_args(["--github-output"]).github_output is True
+
+
+@patch("github_rest_api.scripts.lint_repo.lint_repo")
+def test_main_detect_prints_json_without_linting(
+    mock_lint_repo, tmp_path, monkeypatch, capsys
+):
+    _init_repo(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'demo'\nrequires-python = '>=3.14'\n",
+        },
+    )
+    monkeypatch.setattr("sys.argv", ["lint_repo", "--root", str(tmp_path), "--detect"])
+    assert main() == 0
+    mock_lint_repo.assert_not_called()
+    data = json.loads(capsys.readouterr().out)
+    assert data["python"] == "project"
+    assert data["python_versions"] == ["3.14", "3.15"]
+    assert data["rust"] == ""
+    assert data["golang"] == ""
+
+
+@patch("github_rest_api.scripts.lint_repo.lint_repo")
+def test_main_github_output_implies_detect(
+    mock_lint_repo, tmp_path, monkeypatch, capsys
+):
+    _init_repo(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'demo'\nrequires-python = '>=3.13,<3.15'\n",
+        },
+    )
+    out_file = tmp_path / "gh_out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
+    monkeypatch.setattr(
+        "sys.argv", ["lint_repo", "--root", str(tmp_path), "--github-output"]
+    )
+    assert main() == 0
+    mock_lint_repo.assert_not_called()
+    data = json.loads(capsys.readouterr().out)
+    assert data["python_versions"] == ["3.13", "3.14"]
+    assert 'python-versions=["3.13","3.14"]' in out_file.read_text(encoding="utf-8")
+
+
+def test_main_detect_returns_1_on_incompatible_requires_python(
+    tmp_path, monkeypatch, capsys
+):
+    _init_repo(
+        tmp_path,
+        {"pyproject.toml": "[project]\nname = 'demo'\nrequires-python = '>=3.16'\n"},
+    )
+    monkeypatch.setattr("sys.argv", ["lint_repo", "--root", str(tmp_path), "--detect"])
+    assert main() == 1
+    assert "No candidate Python versions" in capsys.readouterr().err

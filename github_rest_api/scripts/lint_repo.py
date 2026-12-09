@@ -16,15 +16,22 @@ check runs before reporting failures -- but all three are configurable:
   everything.
 - ``--test``: also run each language's test suite, alongside linting.
   ``--test-only`` runs just the tests, skipping lint checks entirely.
+- ``--python <version>``: pass ``--python <version>`` to ``uv sync`` and
+  ``uv run`` for Python project checks and tests.
+- ``--detect`` / ``--github-output``: detect repository languages and
+  compatible Python versions (from ``pyproject.toml``) and output them as
+  JSON (and optionally ``GITHUB_OUTPUT`` lines) without running checks.
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess as sp
 import sys
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +39,8 @@ from typing import Literal, cast
 
 from dulwich.index import IndexEntry
 from dulwich.repo import Repo
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 
 #: The outcome of running one check.
 Outcome = Literal["pass", "fail", "skip"]
@@ -41,6 +50,9 @@ OnMissingTool = Literal["fail", "skip"]
 
 # Order mirrors the `detect` job in lint.yaml.
 LANGUAGES = ["python", "rust", "golang", "bash", "fish", "lua", "markdown"]
+
+# Default Python minor versions tested by CI workflows.
+DEFAULT_PYTHON_VERSIONS: tuple[str, ...] = ("3.13", "3.14", "3.15")
 
 
 def list_tracked_files(root: Path) -> list[str]:
@@ -115,6 +127,108 @@ def detect_languages(files: Sequence[str]) -> dict[str, str]:
     if any_match("*.md"):
         languages["markdown"] = "files"
     return languages
+
+
+def resolve_python_versions(
+    pyproject_path: Path,
+    candidates: Sequence[str] = DEFAULT_PYTHON_VERSIONS,
+) -> list[str]:
+    """Resolve candidate Python versions compatible with ``pyproject.toml``.
+
+    Reads ``[project].requires-python`` from `pyproject_path` and returns the
+    subset of `candidates` that satisfy it. When ``[project]`` or
+    ``requires-python`` is absent, all `candidates` are returned.
+
+    A minor version candidate ``M.m`` is kept if the specifier accepts either
+    ``M.m`` itself or any patch release ``M.m.p`` (probing boundary patches
+    derived from the specifier so patch-level constraints like ``>=3.13.2`` or
+    ``==3.14.5`` are handled accurately).
+    """
+    with pyproject_path.open("rb") as f:
+        data = tomllib.load(f)
+
+    project = data.get("project")
+    requires_python = (
+        project.get("requires-python") if isinstance(project, dict) else None
+    )
+    if requires_python is not None:
+        if not isinstance(requires_python, str):
+            raise ValueError(
+                f"Invalid project.requires-python in {pyproject_path.name}: {requires_python!r}"
+            )
+        try:
+            spec = SpecifierSet(requires_python)
+        except InvalidSpecifier as e:
+            raise ValueError(
+                f"Invalid project.requires-python in {pyproject_path.name}: {requires_python!r}"
+            ) from e
+        patches = {0}
+        for s in spec:
+            raw = s.version.removesuffix(".*")
+            try:
+                p = Version(raw).micro
+            except InvalidVersion:
+                continue
+            patches.update((max(0, p - 1), p, p + 1))
+        patches.add(max(patches) + 1)
+        versions = [
+            v
+            for v in candidates
+            if spec.contains(v) or any(spec.contains(f"{v}.{p}") for p in patches)
+        ]
+    else:
+        versions = list(candidates)
+
+    if not versions:
+        raise ValueError(
+            f"No candidate Python versions {list(candidates)} satisfy "
+            f"project.requires-python={requires_python!r}"
+        )
+    return versions
+
+
+def detect_repo(
+    root: str | Path = ".",
+    github_output: bool = False,
+) -> dict[str, str | list[str]]:
+    """Detect repository languages and compatible Python versions.
+
+    :param root: The root directory of the git repository.
+    :param github_output: When True, also append ``key=value`` lines to the
+        file specified by ``os.environ["GITHUB_OUTPUT"]`` (using
+        ``python-versions`` with a hyphen to follow GitHub Actions output
+        naming conventions).
+    :return: A dictionary mapping each supported language in ``LANGUAGES`` to
+        its detection mode (or ``""`` when absent), plus ``"python_versions"``
+        (a list of compatible Python version strings when ``python == "project"``,
+        or ``[]`` otherwise).
+    """
+    root = Path(root)
+    files = list_tracked_files(root)
+    detected = detect_languages(files)
+    python_versions = (
+        resolve_python_versions(root / "pyproject.toml")
+        if detected.get("python") == "project"
+        else []
+    )
+    result: dict[str, str | list[str]] = {}
+    for language in LANGUAGES:
+        result[language] = detected.get(language, "")
+        if language == "python":
+            result["python_versions"] = python_versions
+
+    if github_output:
+        output_path = os.environ.get("GITHUB_OUTPUT")
+        if not output_path:
+            raise ValueError("GITHUB_OUTPUT environment variable is not set or empty.")
+        with Path(output_path).open("a", encoding="utf-8") as f:
+            for key, value in result.items():
+                if key == "python_versions":
+                    encoded = json.dumps(value, separators=(",", ":"))
+                    f.write(f"python-versions={encoded}\n")
+                else:
+                    f.write(f"{key}={value}\n")
+    return result
 
 
 def _files_matching(files: Sequence[str], pattern: str) -> list[str]:
@@ -208,35 +322,57 @@ def _check_pep723_script_types(script: str, cwd: Path) -> bool:
     return sp.run(["ty", "check", "--python", python, script], cwd=cwd).returncode == 0
 
 
-def build_python_project_checks(fix: bool = False) -> list[Check]:
+def _python_args(python: str | None) -> list[str]:
+    """Return ``["--python", version]`` when `python` is set, else ``[]``."""
+    if python is None:
+        return []
+    version = python.strip()
+    if not version:
+        raise ValueError("--python must be a non-empty version or interpreter string.")
+    return ["--python", version]
+
+
+def build_python_project_checks(
+    fix: bool = False, python: str | None = None
+) -> list[Check]:
+    uv_python = _python_args(python)
     return [
-        Check("python-project: uv sync", command=["uv", "sync", "--all-extras"]),
+        Check(
+            "python-project: uv sync",
+            command=["uv", "sync", "--all-extras", *uv_python],
+        ),
         Check(
             "python-project: pyproject-fmt",
             command=_cmd(
                 fix,
-                ["uv", "run", "pyproject-fmt", "pyproject.toml"],
-                ["uv", "run", "pyproject-fmt", "--check", "pyproject.toml"],
+                ["uv", "run", *uv_python, "pyproject-fmt", "pyproject.toml"],
+                ["uv", "run", *uv_python, "pyproject-fmt", "--check", "pyproject.toml"],
             ),
         ),
         Check(
             "python-project: ruff format",
             command=_cmd(
                 fix,
-                ["uv", "run", "ruff", "format", "./"],
-                ["uv", "run", "ruff", "format", "--check", "./"],
+                ["uv", "run", *uv_python, "ruff", "format", "./"],
+                ["uv", "run", *uv_python, "ruff", "format", "--check", "./"],
             ),
         ),
         Check(
             "python-project: ruff check",
             command=_cmd(
                 fix,
-                ["uv", "run", "ruff", "check", "--fix"],
-                ["uv", "run", "ruff", "check"],
+                ["uv", "run", *uv_python, "ruff", "check", "--fix"],
+                ["uv", "run", *uv_python, "ruff", "check"],
             ),
         ),
-        Check("python-project: ty check", command=["uv", "run", "ty", "check"]),
-        Check("python-project: deptry", command=["uv", "run", "deptry", "."]),
+        Check(
+            "python-project: ty check",
+            command=["uv", "run", *uv_python, "ty", "check"],
+        ),
+        Check(
+            "python-project: deptry",
+            command=["uv", "run", *uv_python, "deptry", "."],
+        ),
     ]
 
 
@@ -452,6 +588,7 @@ def build_checks(
     fix: bool = False,
     check_links: bool = False,
     check_spelling: bool = False,
+    python: str | None = None,
 ) -> list[Check]:
     """Build the list of checks to run for the detected languages.
 
@@ -464,11 +601,13 @@ def build_checks(
         linter with no safe autofix, a link checker) runs the same either way.
     :param check_links: Include the non-fatal Lychee check for Markdown links.
     :param check_spelling: Include the codespell check for Markdown spelling.
+    :param python: Optional Python version/interpreter passed via ``--python``
+        to ``uv sync`` and ``uv run`` for Python project checks.
     """
     checks: list[Check] = []
     if "python" in languages:
         checks += (
-            build_python_project_checks(fix)
+            build_python_project_checks(fix, python=python)
             if languages["python"] == "project"
             else build_python_scripts_checks(files, root, fix)
         )
@@ -497,14 +636,21 @@ def build_checks(
     return checks
 
 
-def build_python_project_test_checks() -> list[Check]:
+def build_python_project_test_checks(python: str | None = None) -> list[Check]:
+    uv_python = _python_args(python)
     return [
         # `--test-only` skips `build_python_project_checks` entirely, whose
         # own leading `uv sync --all-extras` this would otherwise rely on --
         # without it, `uv run pytest`'s implicit sync only covers the
         # default dependency group, not extras a test might need.
-        Check("python-project: uv sync", command=["uv", "sync", "--all-extras"]),
-        Check("python-project: pytest", command=["uv", "run", "pytest"]),
+        Check(
+            "python-project: uv sync",
+            command=["uv", "sync", "--all-extras", *uv_python],
+        ),
+        Check(
+            "python-project: pytest",
+            command=["uv", "run", *uv_python, "pytest"],
+        ),
     ]
 
 
@@ -544,7 +690,10 @@ def build_golang_test_checks() -> list[Check]:
 
 
 def build_test_checks(
-    languages: dict[str, str], files: Sequence[str], root: Path
+    languages: dict[str, str],
+    files: Sequence[str],
+    root: Path,
+    python: str | None = None,
 ) -> list[Check]:
     """Build the list of test-running checks for the detected languages.
 
@@ -558,11 +707,13 @@ def build_test_checks(
         returned by `detect_languages`.
     :param files: The relative paths of all git-tracked files in the repo.
     :param root: The root directory of the repository being linted.
+    :param python: Optional Python version/interpreter passed via ``--python``
+        to ``uv sync`` and ``uv run pytest`` for Python project tests.
     """
     checks: list[Check] = []
     if "python" in languages:
         checks += (
-            build_python_project_test_checks()
+            build_python_project_test_checks(python=python)
             if languages["python"] == "project"
             else build_python_scripts_test_checks(files, root)
         )
@@ -684,6 +835,7 @@ def lint_repo(
     test_only: bool = False,
     check_links: bool = False,
     check_spelling: bool = False,
+    python: str | None = None,
 ) -> list[str]:
     """Detect the languages of a git repository and lint each of them.
 
@@ -703,9 +855,12 @@ def lint_repo(
         entirely. Implies `test`.
     :param check_links: Include the non-fatal Lychee check for Markdown links.
     :param check_spelling: Include the codespell check for Markdown spelling.
+    :param python: Optional Python version/interpreter passed via ``--python``
+        to ``uv sync`` and ``uv run`` for Python project checks and tests.
     :return: The names of the fatal checks that failed (empty if everything
         passed).
     """
+    _python_args(python)
     root = Path(root)
     files = list_tracked_files(root)
     detected = detect_languages(files)
@@ -738,9 +893,10 @@ def lint_repo(
             fix,
             check_links=check_links,
             check_spelling=check_spelling,
+            python=python,
         )
     if test or test_only:
-        checks += build_test_checks(selected, files, root)
+        checks += build_test_checks(selected, files, root, python=python)
     if not checks:
         print("No checks to run.")
         return []
@@ -846,12 +1002,47 @@ def parse_args(args=None, namespace=None) -> argparse.Namespace:
             "Implies --test."
         ),
     )
+    parser.add_argument(
+        "--python",
+        dest="python",
+        default=None,
+        metavar="VERSION",
+        help=(
+            "Python version or interpreter (e.g. '3.14') passed via --python "
+            "to 'uv sync' and 'uv run' for Python project checks and tests."
+        ),
+    )
+    parser.add_argument(
+        "--detect",
+        dest="detect",
+        action="store_true",
+        help=(
+            "Detect repository languages and compatible Python versions from "
+            "pyproject.toml, print a JSON object to stdout, and exit without "
+            "running checks (check-execution flags such as --languages, "
+            "--python, --fix, and --test are ignored)."
+        ),
+    )
+    parser.add_argument(
+        "--github-output",
+        dest="github_output",
+        action="store_true",
+        help=(
+            "Implies --detect. In addition to printing JSON to stdout, append "
+            "key=value lines to the file in the GITHUB_OUTPUT environment "
+            "variable."
+        ),
+    )
     return parser.parse_args(args=args, namespace=namespace)
 
 
 def main() -> int:
     args = parse_args()
     try:
+        if args.detect or args.github_output:
+            info = detect_repo(root=args.root, github_output=args.github_output)
+            print(json.dumps(info))
+            return 0
         failed = lint_repo(
             root=args.root,
             languages=args.languages,
@@ -862,6 +1053,7 @@ def main() -> int:
             test_only=args.test_only,
             check_links=args.check_links,
             check_spelling=args.check_spelling,
+            python=args.python,
         )
     except Exception as e:
         print(str(e), file=sys.stderr)

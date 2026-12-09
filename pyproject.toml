@@ -16,6 +16,7 @@ classifiers = [
 ]
 dependencies = [
   "dulwich>=0.25.1",
+  "packaging>=24",
   "psutil>=5.9.4",
   "pynacl>=1.5",
   "pyyaml>=6",
